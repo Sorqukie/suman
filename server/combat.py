@@ -326,8 +326,8 @@ def handle_power_hit(session, data):
                 if random.random() < 0.9: 
                     process_drop_reward(
                         session, 
-                        drop_x, 
-                        drop_y, 
+                        target.get("x", 0), 
+                        target.get("y", 0), 
                         gold=gold_amount, 
                         hp_gain=hp_gain, 
                         drop_gear=should_drop_gear,
