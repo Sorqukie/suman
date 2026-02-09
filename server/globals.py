@@ -435,8 +435,22 @@ def send_hp_update(session, entity_id, delta):
 
 
 def send_xp_reward(session, xp_amount: int):
+    # Clamp/guard XP to avoid runaway grants
+    try:
+        amt = int(xp_amount)
+    except Exception:
+        print(f"[{get_active_character_name(session)}] Invalid XP amount: {xp_amount}")
+        return
+
+    if amt <= 0:
+        return
+
+    if amt > XP_CAP_PER_KILL:
+        print(f"[{get_active_character_name(session)}] XP capped {amt} -> {XP_CAP_PER_KILL}")
+        amt = XP_CAP_PER_KILL
+
     bb = BitBuffer()
-    bb.write_method_4(int(xp_amount))
+    bb.write_method_4(amt)
     payload = bb.to_bytes()
     packet = struct.pack(">HH", 0x2B, len(payload)) + payload
     session.conn.sendall(packet)

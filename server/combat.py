@@ -263,12 +263,12 @@ def handle_power_hit(session, data):
     target = None
     level = session.current_level
 
-    # Check session entities (players/pets)
+    # Check session entities (players/pets/NPC props pointer)
     if target_entity_id in session.entities:
         target = session.entities[target_entity_id]
-    # Check level NPCs (shared)
-    elif level in GS.level_npcs and target_entity_id in GS.level_npcs[level]:
-        target = GS.level_npcs[level][target_entity_id]
+    # Check level NPCs (shared) using canonical props
+    elif level:
+        target = get_npc_props(level, target_entity_id)
 
     if target:
         ent_name = target.get("name")
