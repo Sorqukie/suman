@@ -3,7 +3,7 @@ import time
 import threading
 import struct
 from BitBuffer import BitBuffer
-from globals import GS, send_hp_update
+from globals import GS, send_hp_update, get_npc_props
 from combat import apply_and_broadcast_hp_delta
 
 #AI now enabled for server-side enemy control
@@ -46,7 +46,8 @@ def update_npc_physics(npc, dt=TIMESTEP, steps=18):
 
     npc["pos_x"] += vx * dt * steps
     npc["pos_y"] += vy * dt * steps
-    
+    npc["x"] = npc["pos_x"]
+    npc["y"] = npc["pos_y"]
     npc["velocity_x"] = vx
     npc["velocity_y"] = vy
 
@@ -78,6 +79,23 @@ def broadcast_npc_move(npc, level_name, delta_x, delta_y, delta_vx):
             s.conn.sendall(pkt)
         except Exception as e:
             print(f"    ✗ {s.addr}: {e}")
+
+
+def broadcast_remove_buff(entity_id, buff_type_id, instance_id, level_name):
+    recipients = [s for s in GS.all_sessions if s.player_spawned and s.current_level == level_name]
+    
+    bb = BitBuffer(debug=False)
+    bb.write_method_9(entity_id)
+    bb.write_method_9(buff_type_id)
+    bb.write_method_9(instance_id)
+    payload = bb.to_bytes()
+    pkt = struct.pack(">HH", 0x0C, len(payload)) + payload
+
+    for s in recipients:
+        try:
+            s.conn.sendall(pkt)
+        except Exception as e:
+            print(f"[AI Buff] Error sending buff remove to {s.addr}: {e}")
 
 def broadcast_npc_attack(npc, target_player, level_name, damage):
     """Broadcast NPC attack: power cast + power hit packets"""
@@ -219,7 +237,19 @@ def run_ai_loop(level_name):
             # Skip dead NPCs
             if npc.get("hp", 1) <= 0 or npc.get("dead", False):
                 continue
-                
+            
+            # Expire buffs for server NPCs
+            buffs = npc.setdefault("buffs", [])
+            if buffs:
+                remaining_buffs = []
+                for buff in buffs:
+                    if buff.get("expires_at", 0) <= current_time:
+                        broadcast_remove_buff(npc["id"], buff.get("buff_type_id", 0), buff.get("instance_id", 0), level_name)
+                    else:
+                        remaining_buffs.append(buff)
+                if len(remaining_buffs) != len(buffs):
+                    npc["buffs"] = remaining_buffs
+
             npc["pos_x"] = npc.get("pos_x", npc.get("x", 0.0))
             npc["pos_y"] = npc.get("pos_y", npc.get("y", 0.0))
 

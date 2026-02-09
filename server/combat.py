@@ -1,10 +1,21 @@
 import struct
+import time
 
 from BitBuffer import BitBuffer
 from accounts import save_characters
 from bitreader import BitReader
 from constants import Entity, PowerType, GearType, class_64, class_1, EntType, class_21, Game
-from globals import send_consumable_update, build_change_offset_y_packet, GS, send_xp_reward, send_hp_update, send_quest_progress, record_dungeon_kill
+from globals import (
+    send_consumable_update,
+    build_change_offset_y_packet,
+    GS,
+    send_xp_reward,
+    send_hp_update,
+    send_quest_progress,
+    record_dungeon_kill,
+    get_npc_props,
+    XP_CAP_PER_KILL,
+)
 from level_config import LEVEL_CONFIG
 
 
@@ -317,6 +328,9 @@ def handle_power_hit(session, data):
                 base_gold = calculate_npc_gold(ent_name, npc_level)
                 gold_amount = get_modified_gold(base_gold, find_bonuses.get("gold_find", 0))
                 xp_amount = calculate_npc_exp(ent_name, npc_level)
+                if xp_amount > XP_CAP_PER_KILL:
+                    print(f"[Combat] XP capped for {ent_name}: {xp_amount} -> {XP_CAP_PER_KILL}")
+                    xp_amount = XP_CAP_PER_KILL
                 
                 # Send XP reward immediately
                 send_xp_reward(session, xp_amount)
@@ -381,10 +395,12 @@ def handle_power_hit(session, data):
                     should_drop_gear, gear_tier = False, 0
 
                 if random.random() < 0.9: 
+                    death_x = int(round(target.get("pos_x", target.get("x", 0))))
+                    death_y = int(round(target.get("pos_y", target.get("y", 0))))
                     process_drop_reward(
                         session, 
-                        target.get("x", 0), 
-                        target.get("y", 0), 
+                        death_x, 
+                        death_y, 
                         gold=gold_amount, 
                         hp_gain=hp_gain, 
                         drop_gear=should_drop_gear,
@@ -497,6 +513,33 @@ def handle_add_buff(session, data):
             for _ in range(mod_value_count):
                 mod_value = br.read_method_560()
                 mod_values.append(mod_value)
+
+    # Track buff server-side for NPCs (team 2 only)
+    target_props = get_npc_props(session.current_level, entity_id)
+    if target_props and target_props.get("team") == 2:
+        buffs = target_props.setdefault("buffs", [])
+        expires_at = time.time() + duration
+        updated = False
+        for buff in buffs:
+            if buff.get("instance_id") == sequence_id:
+                buff.update({
+                    "buff_type_id": buff_type_id,
+                    "stack_count": stack_count,
+                    "expires_at": expires_at,
+                    "duration": duration,
+                    "caster_id": caster_id,
+                })
+                updated = True
+                break
+        if not updated:
+            buffs.append({
+                "buff_type_id": buff_type_id,
+                "instance_id": sequence_id,
+                "stack_count": stack_count,
+                "expires_at": expires_at,
+                "duration": duration,
+                "caster_id": caster_id,
+            })
 
     # Broadcast unchanged packet to other clients in same level
     for other in GS.all_sessions:

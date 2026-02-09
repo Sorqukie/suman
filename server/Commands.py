@@ -8,7 +8,7 @@ from BitBuffer import BitBuffer
 from globals import build_start_skit_packet
 from missions import get_mission_extra
 from accounts import save_characters
-from globals import send_gold_reward, send_gear_reward, send_hp_update, send_material_reward, GS, send_npc_dialog, send_consumable_reward, send_charm_reward, send_mount_reward, send_dye_reward, send_new_pet_packet
+from globals import send_gold_reward, send_gear_reward, send_hp_update, send_material_reward, GS, send_npc_dialog, send_consumable_reward, send_charm_reward, send_mount_reward, send_dye_reward, send_new_pet_packet, get_npc_props
 from game_data import get_random_gear_id
 from data.npc_chats import NPC_CHATS
 
@@ -1103,9 +1103,7 @@ def handle_grant_reward(session, data):
         session.processed_reward_sources = set()
     
     # Check if the NPC exists and has already granted rewards (Authoritative Check)
-    level_npcs = GS.level_npcs.get(session.current_level, {})
-    npc = level_npcs.get(source_id)
-    
+    npc = get_npc_props(session.current_level, source_id)
     if npc:
         # Only allow reward if server marked the kill
         if not npc.get("rewards_granted", False):
@@ -1170,8 +1168,8 @@ def handle_grant_reward(session, data):
         # Ground Mob: Trust the coordinates reported by client (which likely match the mob's death location)
         # OR force use of source_ent coordinates if available to be safe
         if source_ent and "x" in source_ent and "y" in source_ent:
-             world_x = int(source_ent["x"])
-             world_y = int(source_ent["y"])
+             world_x = int(source_ent.get("pos_x", source_ent["x"]))
+             world_y = int(source_ent.get("pos_y", source_ent["y"]))
 
     # print(f"[DEBUG_LOOT] Mob={source_id} Name={ent_name} Flying={is_flying} FinalX={world_x} FinalY={world_y}")
 
@@ -1180,6 +1178,9 @@ def handle_grant_reward(session, data):
     print(f"Granted Reward Request for {source_id}: XP={exp}, Gold={gold}, Item={drop_gear}")
 
 def process_drop_reward(session, x, y, gold=0, hp_gain=0, drop_gear=False, material_id=0, target_id=0, gear_tier=0, specific_gear_id=None):
+    # Normalize coordinates to ints for BitBuffer writers
+    x = int(round(x))
+    y = int(round(y))
     # Initialize session tracking if needed
     if not hasattr(session, "pending_loot"):
         session.pending_loot = {}

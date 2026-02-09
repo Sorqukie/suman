@@ -10,6 +10,8 @@ HOST = "127.0.0.1"
 PORTS = [8080]# Developer mode Port : 7498
 PORT_HTTP = 8081
 
+XP_CAP_PER_KILL = 50_000
+
 class GlobalState:
     def __init__(self):
         self.current_characters = {}
@@ -488,6 +490,23 @@ def record_dungeon_kill(level_name: str, enemy_id: int):
     percent = min(100, int((kills * 100) / total)) if total else 0
     run["last_reset"] = time.time()
     return {"kills": kills, "total": total, "percent": percent}
+
+
+def get_npc_props(level_name: str, npc_id: int):
+    """
+    Resolve the canonical NPC props dict for a level entity id.
+    """
+    level_map = GS.level_entities.get(level_name, {})
+    container = level_map.get(npc_id)
+    if container and container.get("kind") == "npc":
+        return container.get("props")
+    # Fallback (should be same structure)
+    if level_name in GS.level_npcs and npc_id in GS.level_npcs[level_name]:
+        ent = GS.level_npcs[level_name][npc_id]
+        if isinstance(ent, dict) and ent.get("kind") == "npc":
+            return ent.get("props", ent)
+        return ent
+    return None
 
 
 def build_hatchery_packet(eggs: list[int], reset_time: int):

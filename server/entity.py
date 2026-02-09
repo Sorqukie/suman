@@ -576,6 +576,11 @@ def ensure_level_npcs(level_name: str) -> None:
 
         npc = dict(npc_template)
         npc["id"] = npc_id
+        # Seed position fields consistently
+        npc.setdefault("x", npc.get("pos_x", npc.get("x", 0.0)))
+        npc.setdefault("y", npc.get("pos_y", npc.get("y", 0.0)))
+        npc["pos_x"] = npc.get("x", 0.0)
+        npc["pos_y"] = npc.get("y", 0.0)
 
         level_map[npc_id] = {
             "id": npc_id,
