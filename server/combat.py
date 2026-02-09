@@ -4,7 +4,7 @@ from BitBuffer import BitBuffer
 from accounts import save_characters
 from bitreader import BitReader
 from constants import Entity, PowerType, GearType, class_64, class_1, EntType, class_21, Game
-from globals import send_consumable_update, build_change_offset_y_packet, GS, send_xp_reward
+from globals import send_consumable_update, build_change_offset_y_packet, GS, send_xp_reward, send_hp_update
 from level_config import LEVEL_CONFIG
 
 
@@ -386,13 +386,51 @@ def handle_power_hit(session, data):
                     )
                 print(f"[Combat] Lethal on {ent_name} ({rank}, Realm={realm}). Dropping {gold_amount} Gold, {hp_gain} HP, XP={xp_amount}, Material={material_id}.")
 
+    # If the target is a player, we MUST send an authoritative HP update (0x3A) 
+    # because the client often ignores the HP loss in the 0x0A hit packet for itself.
+    target_player_session = None
+    if target.get("is_player", False):
+        # Find the session for this player entity
+        if target.get("id") == session.clientEntID:
+            target_player_session = session
+        else:
+            for s in GS.all_sessions:
+                if s.clientEntID == target.get("id"):
+                    target_player_session = s
+                    break
+    
+    if target_player_session:
+         # Send actual HP loss (negative delta)
+         # Note: damage_value is positive, so we send -damage_value
+         send_hp_update(target_player_session, target.get("id"), -damage_value)
+
+
+    # If the target is a player, we MUST send an authoritative HP update (0x3A) 
+    # because the client often ignores the HP loss in the 0x0A hit packet for itself.
+    target_player_session = None
+    if target.get("is_player", False):
+        # Find the session for this player entity
+        if target.get("id") == session.clientEntID:
+            target_player_session = session
+        else:
+            for s in GS.all_sessions:
+                if s.clientEntID == target.get("id"):
+                    target_player_session = s
+                    break
+    
+    if target_player_session:
+         # Send actual HP loss (negative delta)
+         # Note: damage_value is positive, so we send -damage_value
+         send_hp_update(target_player_session, target.get("id"), -damage_value)
 
     # Forward packet unchanged to other clients in same level
+    # If using Client-Side AI (player sends hit for enemy), we must echo it back to the player 
+    # if they are the target so they see the damage.
     for other in GS.all_sessions:
         if (
-                other is not session
-                and other.player_spawned
+                other.player_spawned
                 and other.current_level == session.current_level
+                and (other is not session or target_entity_id == session.clientEntID)
         ):
             other.conn.sendall(data)
 

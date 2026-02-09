@@ -100,10 +100,15 @@ def load_npc_data_for_level(level_name: str) -> list:
         with open(json_path, 'r') as file:
             data = json.load(file)
 
-        # Filter out hostile enemies (team 2) for tutorial levels
-        # The user wants to ensure no enemies are spawned by the server in these areas
-        if level_name in ("CraftTownTutorial", "TutorialDungeon", "TutorialBoat"):
+        # Filter out hostile enemies (team 2) for tutorial levels only
+        # Other dungeons use server-side AI (enabled in ai_logic.py)
+        CLIENT_AI_LEVELS = (
+            "TutorialDungeon", 
+            "TutorialBoat",
+        )
+        if level_name in CLIENT_AI_LEVELS:
             data = [npc for npc in data if npc.get("team") != 2]
+
 
         return data
     except (FileNotFoundError, json.JSONDecodeError) as e:
