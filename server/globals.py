@@ -10,8 +10,6 @@ HOST = "127.0.0.1"
 PORTS = [8080]# Developer mode Port : 7498
 PORT_HTTP = 8081
 
-XP_CAP_PER_KILL = 50_000
-
 class GlobalState:
     def __init__(self):
         self.current_characters = {}
@@ -26,9 +24,7 @@ class GlobalState:
         self.next_entity_id = 100000
         self.all_sessions = []
         self.house_visits = {} # token -> owner_char
-        # Per-dungeon run bookkeeping (enemy totals + kills)
-        # Keyed by level name, values: {"total": int, "killed_ids": set(int), "last_reset": float}
-        self.dungeon_runs = {}
+        self.dungeon_runs = {}  # level_name -> {"total": N, "killed_ids": set()}
 
 # a single shared instance:
 GS = GlobalState()
@@ -38,12 +34,54 @@ all_sessions = GS.all_sessions
 SECRET_HEX = "815bfb010cd7b1b4e6aa90abc7679028"
 SECRET      = bytes.fromhex(SECRET_HEX)
 
+XP_CAP_PER_KILL = 50000  # Maximum XP a single kill can grant
+
 def _level_add(level, session):
     s = GS.level_registry.setdefault(level, set())
     s.add(session)
 
 # Helpers
 #############################################
+
+def get_npc_props(level, entity_id):
+    """Look up NPC props dict from GS.level_entities by level name and entity ID."""
+    level_map = GS.level_entities.get(level, {})
+    entry = level_map.get(entity_id)
+    if entry and isinstance(entry, dict):
+        return entry.get("props", entry)
+    return None
+
+def send_quest_progress(session, percent):
+    """Send dungeon quest progress update (0xC8) to client.
+    percent: 0-100 integer representing kill progress.
+    """
+    bb = BitBuffer()
+    bb.write_method_4(int(percent))
+    payload = bb.to_bytes()
+    pkt = struct.pack(">HH", 0xC8, len(payload)) + payload
+    session.conn.sendall(pkt)
+
+def record_dungeon_kill(level, entity_id):
+    """Record an NPC kill in the dungeon run tracker.
+    Returns {"percent": int, "kills": int, "total": int} or None if not a tracked dungeon.
+    """
+    run = GS.dungeon_runs.get(level)
+    if not run:
+        return None
+    killed = run.setdefault("killed_ids", set())
+    killed.add(entity_id)
+    total = run.get("total", 0)
+    kills = len(killed)
+    percent = min(100, int((kills * 100) / total)) if total else 0
+    return {"percent": percent, "kills": kills, "total": total}
+
+def init_dungeon_run(level_name, total_enemies):
+    """Initialize a dungeon run tracker for kill progress."""
+    GS.dungeon_runs[level_name] = {
+        "total": total_enemies,
+        "killed_ids": set(),
+    }
+    print(f"[Dungeon] Initialized run for {level_name}: {total_enemies} total enemies")
 
 def send_chat_status(session, text: str):
     """
@@ -435,92 +473,11 @@ def send_hp_update(session, entity_id, delta):
 
 
 def send_xp_reward(session, xp_amount: int):
-    # Clamp/guard XP to avoid runaway grants
-    try:
-        amt = int(xp_amount)
-    except Exception:
-        print(f"[{get_active_character_name(session)}] Invalid XP amount: {xp_amount}")
-        return
-
-    if amt <= 0:
-        return
-
-    if amt > XP_CAP_PER_KILL:
-        print(f"[{get_active_character_name(session)}] XP capped {amt} -> {XP_CAP_PER_KILL}")
-        amt = XP_CAP_PER_KILL
-
     bb = BitBuffer()
-    bb.write_method_4(amt)
+    bb.write_method_4(int(xp_amount))
     payload = bb.to_bytes()
     packet = struct.pack(">HH", 0x2B, len(payload)) + payload
     session.conn.sendall(packet)
-
-
-def send_quest_progress(session, progress: int):
-    """
-    Push quest/dungeon progress percent to the client (0–100) via PKTTYPE_QUEST_PROGRESS_UPDATE (0xB7).
-    """
-    bb = BitBuffer()
-    bb.write_method_4(int(progress))
-    payload = bb.to_bytes()
-    pkt = struct.pack(">HH", 0xB7, len(payload)) + payload
-    session.conn.sendall(pkt)
-
-
-def init_dungeon_run(level_name: str, total_enemies: int):
-    """
-    Initialize per-dungeon bookkeeping. Idempotent for same level/total.
-    """
-    if total_enemies <= 0:
-        return
-    run = GS.dungeon_runs.get(level_name)
-    if run and run.get("total") == total_enemies:
-        return
-    GS.dungeon_runs[level_name] = {
-        "total": total_enemies,
-        "killed_ids": set(),
-        "last_reset": time.time(),
-    }
-
-
-def record_dungeon_kill(level_name: str, enemy_id: int):
-    """
-    Record a kill and return a progress snapshot (kills/total/percent) or None.
-    """
-    run = GS.dungeon_runs.get(level_name)
-    if not run or run.get("total", 0) <= 0:
-        return None
-
-    killed_ids = run.setdefault("killed_ids", set())
-    if enemy_id in killed_ids:
-        kills = len(killed_ids)
-        total = run["total"]
-        percent = min(100, int((kills * 100) / total)) if total else 0
-        return {"kills": kills, "total": total, "percent": percent}
-
-    killed_ids.add(enemy_id)
-    kills = len(killed_ids)
-    total = run["total"]
-    percent = min(100, int((kills * 100) / total)) if total else 0
-    run["last_reset"] = time.time()
-    return {"kills": kills, "total": total, "percent": percent}
-
-
-def get_npc_props(level_name: str, npc_id: int):
-    """
-    Resolve the canonical NPC props dict for a level entity id.
-    """
-    level_map = GS.level_entities.get(level_name, {})
-    container = level_map.get(npc_id)
-    if container and container.get("kind") == "npc":
-        return container.get("props")
-    # Fallback (should be same structure)
-    if level_name in GS.level_npcs and npc_id in GS.level_npcs[level_name]:
-        ent = GS.level_npcs[level_name][npc_id]
-        if isinstance(ent, dict) and ent.get("kind") == "npc":
-            return ent.get("props", ent)
-        return ent
-    return None
 
 
 def build_hatchery_packet(eggs: list[int], reset_time: int):
@@ -603,6 +560,30 @@ def send_new_pet_packet(session, type_id, special_id, rank, suppress=False):
     session.conn.sendall(pkt)
 
     print(f"[PET] Sent NEW PET : type={type_id}, special_id={special_id}, rank={rank}, suppress={suppress}")
+
+def send_pet_xp_update(session, pet_type_id, pet_special_id, xp_amount, new_level, is_rare_pet_food):
+    """Send pet XP update packet (0x38)
+    
+    Args:
+        session: Player session
+        pet_type_id: Pet type ID
+        pet_special_id: Pet special/instance ID
+        xp_amount: XP gained (client ADDS this to current XP)
+        new_level: The pet's new level after XP gain
+        is_rare_pet_food: Whether rare pet food was used (grants +1 level)
+    """
+    bb = BitBuffer()
+    bb.write_method_6(pet_type_id, class_7.const_19)   # pet type ID
+    bb.write_method_4(pet_special_id)                   # pet special/instance ID
+    bb.write_method_4(xp_amount)                        # XP gain amount
+    bb.write_method_6(new_level, class_7.const_75)      # new level
+    bb.write_method_15(is_rare_pet_food)                # rare pet food flag
+
+    body = bb.to_bytes()
+    pkt = struct.pack(">HH", 0x38, len(body)) + body
+    session.conn.sendall(pkt)
+
+    print(f"[PET XP] Sent pet XP update: type={pet_type_id}, special={pet_special_id}, xp={xp_amount}, level={new_level}, rare={is_rare_pet_food}")
 
 def send_server_shutdown_warning(seconds):
     bb = BitBuffer()
