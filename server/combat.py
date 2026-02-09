@@ -4,7 +4,7 @@ from BitBuffer import BitBuffer
 from accounts import save_characters
 from bitreader import BitReader
 from constants import Entity, PowerType, GearType, class_64, class_1, EntType, class_21, Game
-from globals import send_consumable_update, build_change_offset_y_packet, GS, send_xp_reward, send_hp_update
+from globals import send_consumable_update, build_change_offset_y_packet, GS, send_xp_reward, send_hp_update, send_quest_progress, record_dungeon_kill
 from level_config import LEVEL_CONFIG
 
 
@@ -297,6 +297,15 @@ def handle_power_hit(session, data):
             if team == 2 or (not target.get("is_player", False) and team != 1 and team != 3):
                 target["rewards_granted"] = True
                 target["hp"] = 0
+                
+                # Track dungeon kill progress
+                progress = record_dungeon_kill(level, target_entity_id)
+                if progress:
+                    for s in GS.all_sessions:
+                        if s.player_spawned and s.current_level == level:
+                            send_quest_progress(s, progress["percent"])
+                            if s.current_char_dict:
+                                s.current_char_dict["questTrackerState"] = progress["percent"]
                 
                 npc_level = target.get("level", 1)
                 
@@ -893,5 +902,3 @@ def handle_update_gearset(session, data):
         slots[i + 1] = gear_id
 
     save_characters(session.user_id, session.char_list)
-
-

@@ -3,7 +3,7 @@ import time
 import threading
 import struct
 from BitBuffer import BitBuffer
-from globals import GS
+from globals import GS, send_hp_update
 from combat import apply_and_broadcast_hp_delta
 
 #AI now enabled for server-side enemy control
@@ -158,6 +158,8 @@ def broadcast_npc_attack(npc, target_player, level_name, damage):
             all_sessions=GS.all_sessions,  # Ideally filter by level
             source_name="NPC_Attack"
         )
+        # Also notify the target's own client (apply_and_broadcast_hp_delta skips source_session)
+        send_hp_update(t_session, target_id, -damage)
 
 
 # ───────────────── AI loop per level ─────────────────
@@ -313,4 +315,3 @@ def ensure_ai_loop(level_name, run_func=run_ai_loop):
     t.start()
     _active_ai_threads[level_name] = t
     print(f"[AI] Started NPC AI thread for level '{level_name}'")
-

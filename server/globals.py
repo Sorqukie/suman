@@ -24,6 +24,9 @@ class GlobalState:
         self.next_entity_id = 100000
         self.all_sessions = []
         self.house_visits = {} # token -> owner_char
+        # Per-dungeon run bookkeeping (enemy totals + kills)
+        # Keyed by level name, values: {"total": int, "killed_ids": set(int), "last_reset": float}
+        self.dungeon_runs = {}
 
 # a single shared instance:
 GS = GlobalState()
@@ -435,6 +438,56 @@ def send_xp_reward(session, xp_amount: int):
     payload = bb.to_bytes()
     packet = struct.pack(">HH", 0x2B, len(payload)) + payload
     session.conn.sendall(packet)
+
+
+def send_quest_progress(session, progress: int):
+    """
+    Push quest/dungeon progress percent to the client (0–100) via PKTTYPE_QUEST_PROGRESS_UPDATE (0xB7).
+    """
+    bb = BitBuffer()
+    bb.write_method_4(int(progress))
+    payload = bb.to_bytes()
+    pkt = struct.pack(">HH", 0xB7, len(payload)) + payload
+    session.conn.sendall(pkt)
+
+
+def init_dungeon_run(level_name: str, total_enemies: int):
+    """
+    Initialize per-dungeon bookkeeping. Idempotent for same level/total.
+    """
+    if total_enemies <= 0:
+        return
+    run = GS.dungeon_runs.get(level_name)
+    if run and run.get("total") == total_enemies:
+        return
+    GS.dungeon_runs[level_name] = {
+        "total": total_enemies,
+        "killed_ids": set(),
+        "last_reset": time.time(),
+    }
+
+
+def record_dungeon_kill(level_name: str, enemy_id: int):
+    """
+    Record a kill and return a progress snapshot (kills/total/percent) or None.
+    """
+    run = GS.dungeon_runs.get(level_name)
+    if not run or run.get("total", 0) <= 0:
+        return None
+
+    killed_ids = run.setdefault("killed_ids", set())
+    if enemy_id in killed_ids:
+        kills = len(killed_ids)
+        total = run["total"]
+        percent = min(100, int((kills * 100) / total)) if total else 0
+        return {"kills": kills, "total": total, "percent": percent}
+
+    killed_ids.add(enemy_id)
+    kills = len(killed_ids)
+    total = run["total"]
+    percent = min(100, int((kills * 100) / total)) if total else 0
+    run["last_reset"] = time.time()
+    return {"kills": kills, "total": total, "percent": percent}
 
 
 def build_hatchery_packet(eggs: list[int], reset_time: int):

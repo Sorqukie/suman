@@ -1,12 +1,13 @@
 import json
 import os
 import struct
+import time
 
 from typing import Dict, Any
 from BitBuffer import BitBuffer
 from bitreader import BitReader
 from constants import Entity, class_7, class_20, class_3, Game, LinkUpdater, EntType, GearType, class_64, class_21, class_118, method_277
-from globals import GS
+from globals import GS, init_dungeon_run
 
 """
 Hints NPCs data 
@@ -559,6 +560,15 @@ def ensure_level_npcs(level_name: str) -> None:
         return
 
     npcs = load_npc_data_for_level(level_name)
+    try:
+        from level_config import is_dungeon_level  # local import to avoid circulars
+    except Exception:
+        is_dungeon_level = lambda _: False
+
+    if is_dungeon_level(level_name):
+        total_enemies = sum(1 for npc in npcs if npc.get("team") == 2)
+        init_dungeon_run(level_name, total_enemies)
+
     level_map = GS.level_entities.setdefault(level_name, {})
 
     for npc_template in npcs:

@@ -93,8 +93,6 @@ def read_class_166(br):
 def handle_set_level_complete(session, data):
     br = BitReader(data[4:])
 
-    send_dummy_level_complete(session)
-
     pkt_completion_percent = br.read_method_9()
     pkt_bonus_score_total  = br.read_method_9()
     pkt_gold_reward        = br.read_method_9()
@@ -103,17 +101,21 @@ def handle_set_level_complete(session, data):
     pkt_remaining_kills    = br.read_method_9()
     pkt_required_kills     = br.read_method_9()
     pkt_level_width_score  = br.read_method_9()
-    """
-    print(
-        f"  completion_percent = {pkt_completion_percent}\n"
-        f"  bonus_score_total  = {pkt_bonus_score_total}\n"
-        f"  gold_reward        = {pkt_gold_reward}\n"
-        f"  material_reward    = {pkt_material_reward}\n"
-        f"  gear_count         = {pkt_gear_count}\n"
-        f"  remaining_kills    = {pkt_remaining_kills}\n"
-        f"  required_kills     = {pkt_required_kills}\n"
-        f"  level_width_score  = {pkt_level_width_score}\n"
-    )"""
+
+    # Calculate actual kills using authoritative server dungeon tracker when available
+    run = GS.dungeon_runs.get(session.current_level)
+    if run:
+        actual_kills = len(run.get("killed_ids", []))
+    else:
+        # Fallback to client-reported values
+        actual_kills = pkt_required_kills - pkt_remaining_kills
+
+    # Send dungeon completion with actual values from client
+    send_dummy_level_complete(
+        session,
+        kills=actual_kills,
+        treasure=pkt_gold_reward,
+    )
 
 def send_dummy_level_complete(
     session,
@@ -1105,10 +1107,17 @@ def handle_grant_reward(session, data):
     npc = level_npcs.get(source_id)
     
     if npc:
-        if npc.get("rewards_granted", False):
+        # Only allow reward if server marked the kill
+        if not npc.get("rewards_granted", False):
+            hp_val = npc.get("hp")
+            if hp_val is None or hp_val > 0:
+                print(f"[EXPLOIT PREVENTED] {session.addr} attempted GRANT_REWARD for alive NPC {source_id}.")
+                return
+            # Mark now to allow a single grant if hp <= 0
+            npc["rewards_granted"] = True
+        else:
             print(f"[EXPLOIT PREVENTED] {session.addr} tried to claim rewards from {source_id} again.")
             return
-        npc["rewards_granted"] = True
 
     reward_key = (session.current_level, source_id)
     if reward_key in session.processed_reward_sources:
