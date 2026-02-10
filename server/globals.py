@@ -97,18 +97,26 @@ def init_dungeon_run(level_name, total_enemies):
         "total": total_enemies,
         "killed": 0,
         "killed_ids": set(),
+        "last_reset": time.time(),
     }
     print(f"[Dungeon] Initialized run for {level_name}: {total_enemies} total enemies")
 
 
 def reset_dungeon_run(level_name):
-    """Recompute total enemies for a dungeon and reset kill tracking."""
+    """Recompute total enemies for a dungeon and reset kill tracking + rewards."""
     level_map = GS.level_entities.get(level_name, {})
-    total_enemies = sum(
-        1
-        for ent in level_map.values()
-        if ent.get("kind") == "npc" and ent.get("props", {}).get("team") == 2
-    )
+    total_enemies = 0
+    for ent in level_map.values():
+        if ent.get("kind") != "npc":
+            continue
+        props = ent.get("props", {})
+        if props.get("team") == 2:
+            total_enemies += 1
+            # Reset per-run flags
+            props["rewards_granted"] = False
+            # Reset HP if max known
+            if "max_hp" in props:
+                props["hp"] = props["max_hp"]
     if total_enemies <= 0:
         return
     init_dungeon_run(level_name, total_enemies)

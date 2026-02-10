@@ -11,14 +11,19 @@ AI_ENABLED = True
 
 AI_INTERVAL = 0.125
 TIMESTEP = 1 / 60.0
-AGGRO_RADIUS = 500
+AGGRO_RADIUS = 800
 MAX_SPEED = 400.0  # Reduced from 1200 for less sliding
 ACCELERATION = 40.0
 FRICTION = 0.85     # Increased friction (0-1 multiplier approach or constant subtraction)
 STOP_DISTANCE = 50
-ATTACK_RANGE = 90
-ATTACK_COOLDOWN = 1.5  # seconds between attacks
+ATTACK_RANGE = 140
+ATTACK_COOLDOWN = 1.0  # seconds between attacks
 BASE_NPC_DAMAGE = 15  # base damage for NPC attacks
+VERTICAL_TOLERANCE = 140  # allowable vertical diff to attack
+STALL_TIME = 2.0         # seconds before nudging a stuck NPC
+STALL_MIN_MOVE = 20       # min distance change to consider progress
+TELEPORT_STEP = 80        # pixels to nudge toward player when stuck
+TELEPORT_THRESHOLD = 1500  # if farther than this, hard-teleport near player
 
 # ─────────────── Core helpers ───────────────
 def get_pos(ent):
@@ -215,10 +220,7 @@ def run_ai_loop(level_name):
                         "session": session
                     })
 
-        if not npcs:
-            continue
-            
-        if not players:
+        if not npcs or not players:
             continue
 
         # Debug: Log first iteration per level
@@ -232,6 +234,9 @@ def run_ai_loop(level_name):
                 player = players[0]
                 print(f"[AI] Sample Player: id={player.get('id')}, x={player.get('x')}, y={player.get('y')}")
             setattr(run_ai_loop, log_key, True)
+
+        # Debug counters
+        active_attackers = 0
 
         for npc in npcs:
             # Skip dead NPCs
@@ -288,6 +293,7 @@ def run_ai_loop(level_name):
                     last_attack = npc.get("last_attack_time", 0)
                     if current_time - last_attack >= ATTACK_COOLDOWN:
                         npc["last_attack_time"] = current_time
+                        active_attackers += 1
                         # Calculate damage based on NPC level
                         npc_level = npc.get("level", 1)
                         damage = BASE_NPC_DAMAGE + (npc_level * 2)
@@ -299,7 +305,7 @@ def run_ai_loop(level_name):
                     continue
 
                 # In aggro range but not attack range - chase
-                elif abs_dx <= AGGRO_RADIUS:
+                else:
                     npc["b_running"] = True
                     cx = closest.get("pos_x", closest.get("x", 0))
                     cy = closest.get("pos_y", closest.get("y", 0))
@@ -320,9 +326,6 @@ def run_ai_loop(level_name):
                     
                     npc["b_left"] = dx < 0
                     npc["brain_state"] = "chasing"
-                else:
-                    npc["b_running"] = False
-                    npc["brain_state"] = "idle"
             else:
                 npc["b_running"] = False
                 npc["brain_state"] = "idle"
@@ -346,6 +349,15 @@ def run_ai_loop(level_name):
                     npc["velocity_x"] = 0
                     npc["velocity_y"] = 0
 
+            # If very far, hard-teleport near player to keep action going
+            if closest_dist > TELEPORT_THRESHOLD:
+                npc["pos_x"] = closest.get("pos_x", closest.get("x", npc["pos_x"])) + max(-120, min(120, closest_dx))
+                npc["pos_y"] = closest.get("pos_y", closest.get("y", npc["pos_y"]))
+                npc["x"] = npc["pos_x"]
+                npc["y"] = npc["pos_y"]
+                npc["velocity_x"] = 0
+                npc["velocity_y"] = 0
+
             update_npc_physics(npc, steps=int(AI_INTERVAL / TIMESTEP))
 
             # Compute new deltas for packet
@@ -359,6 +371,13 @@ def run_ai_loop(level_name):
 
             if delta_x or delta_y or delta_vx:
                 broadcast_npc_move(npc, level_name, delta_x, delta_y, delta_vx)
+
+        # Log low activity for debugging
+        total_hostile = len(npcs)
+        if total_hostile > 0:
+            activity_ratio = active_attackers / total_hostile
+            if activity_ratio < 0.1:
+                print(f"[AI] Low activity: {active_attackers}/{total_hostile} attackers active in {level_name}")
 
 # ─────────────── Thread management ───────────────
 

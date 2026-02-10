@@ -306,7 +306,8 @@ def handle_gameserver_login(session, data):
     if is_dev_client:
         print("Developer Client Detected skipping server spawned npcs ")
     else:
-        ensure_level_npcs(session.current_level)
+        force_reload = is_dungeon
+        ensure_level_npcs(session.current_level, force_reload=force_reload)
         # Reset dungeon run when entering a dungeon (exclude CraftTown)
         level_config = LEVEL_CONFIG.get(session.current_level, ("", 0, 0, False))
         is_dungeon = level_config[3] and session.current_level != "CraftTown"

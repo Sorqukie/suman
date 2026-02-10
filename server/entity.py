@@ -555,13 +555,13 @@ def handle_entity_full_update(session, data):
                     other.conn.sendall(framed)
                     #print(f"[JOIN] Broadcasted Send_Entity_Data for {ent_dict['name']} → {other.addr}")
 
-def ensure_level_npcs(level_name: str) -> None:
+def ensure_level_npcs(level_name: str, force_reload: bool = False) -> None:
     try:
         from level_config import is_dungeon_level  # local import to avoid circulars
     except Exception:
         is_dungeon_level = lambda _: False
 
-    if level_name in GS.level_entities:
+    if level_name in GS.level_entities and not force_reload:
         # Level already loaded — just reset dungeon tracker if needed
         if is_dungeon_level(level_name):
             level_map = GS.level_entities[level_name]
@@ -577,6 +577,8 @@ def ensure_level_npcs(level_name: str) -> None:
                     props.pop("rewards_granted", None)
                     props.pop("hp", None)
         return
+    if force_reload and level_name in GS.level_entities:
+        del GS.level_entities[level_name]
 
     npcs = load_npc_data_for_level(level_name)
 
