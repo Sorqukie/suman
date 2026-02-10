@@ -402,22 +402,22 @@ def handle_power_hit(session, data):
             else:
                 should_drop_gear, gear_tier = False, 0
 
-                if random.random() < 0.9: 
-                    death_x = int(round(target.get("pos_x", target.get("x", 0))))
-                    death_y = int(round(target.get("pos_y", target.get("y", 0))))
-                    process_drop_reward(
-                        session, 
-                        death_x, 
-                        death_y, 
-                        gold=gold_amount, 
-                        hp_gain=hp_gain, 
-                        drop_gear=should_drop_gear,
-                        gear_tier=gear_tier,
-                        material_id=material_id,
-                        target_id=target_entity_id,
-                        specific_gear_id=specific_gear_id
-                    )
-                print(f"[Combat] Lethal on {ent_name} ({rank}, Realm={realm}). Dropping {gold_amount} Gold, {hp_gain} HP, XP={xp_amount}, Material={material_id}.")
+            # Spawn loot drops for both dungeon and non-dungeon kills
+            death_x = int(round(target.get("pos_x", target.get("x", 0))))
+            death_y = int(round(target.get("pos_y", target.get("y", 0))))
+            process_drop_reward(
+                session,
+                death_x,
+                death_y,
+                gold=gold_amount,
+                hp_gain=hp_gain,
+                drop_gear=should_drop_gear,
+                gear_tier=gear_tier,
+                material_id=material_id,
+                target_id=target_entity_id,
+                specific_gear_id=specific_gear_id
+            )
+            print(f"[Combat] Lethal on {ent_name} ({rank}, Realm={realm}). Dropping {gold_amount} Gold, {hp_gain} HP, XP={xp_amount}, Material={material_id}.")
 
     # If the target is a player, we MUST send an authoritative HP update (0x3A) 
     # because the client often ignores the HP loss in the 0x0A hit packet for itself.

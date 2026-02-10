@@ -313,9 +313,9 @@ def handle_gameserver_login(session, data):
         is_dungeon = level_config[3] and session.current_level != "CraftTown"
         if is_dungeon:
             reset_dungeon_run(session.current_level)
-            # Clear per-session dedupe so loot/XP work per run
-            session.processed_reward_sources = set()
-            session.granted_xp_targets = set()
+        # Clear per-session dedupe so loot/XP work on every zone entry
+        session.processed_reward_sources = set()
+        session.granted_xp_targets = set()
         run = GS.dungeon_runs.get(session.current_level)
         if run:
             kills = len(run.get("killed_ids", []))
