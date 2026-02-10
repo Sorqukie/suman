@@ -5,18 +5,20 @@ import struct
 from BitBuffer import BitBuffer
 from globals import GS, send_hp_update, get_npc_props
 from combat import apply_and_broadcast_hp_delta
+from game_data import get_ent_type
 
 #AI now enabled for server-side enemy control
 AI_ENABLED = True
 
 AI_INTERVAL = 0.125
 TIMESTEP = 1 / 60.0
-AGGRO_RADIUS = 800
+AGGRO_RADIUS = 700
 MAX_SPEED = 400.0  # Reduced from 1200 for less sliding
 ACCELERATION = 40.0
 FRICTION = 0.85     # Increased friction (0-1 multiplier approach or constant subtraction)
 STOP_DISTANCE = 50
 ATTACK_RANGE = 140
+RANGED_ATTACK_RANGE = 350  # Ranged enemies stop and shoot from this distance
 ATTACK_COOLDOWN = 1.0  # seconds between attacks
 BASE_NPC_DAMAGE = 15  # base damage for NPC attacks
 VERTICAL_TOLERANCE = 140  # allowable vertical diff to attack
@@ -103,15 +105,45 @@ def broadcast_remove_buff(entity_id, buff_type_id, instance_id, level_name):
             print(f"[AI Buff] Error sending buff remove to {s.addr}: {e}")
 
 def broadcast_npc_attack(npc, target_player, level_name, damage):
-    """Broadcast NPC attack: power cast + power hit packets"""
+    """Broadcast NPC attack: power cast + power hit packets."""
     recipients = [s for s in GS.all_sessions if s.player_spawned and s.current_level == level_name]
     
     npc_id = npc["id"]
     target_id = target_player.get("id")
-    power_id = npc.get("power_id", 1)  # Default power ID
-    if power_id == 0: power_id = 2     # Fallback if config has 0
+    # Resolving Power ID to fix client crash (0x09 requires valid int ID)
+    # Server data lacks IDs for monster powers like "EyeBolt", so we map them 
+    # to visually similar Player Ability IDs.
     
-    print(f"[AI Attack] NPC ID:{npc_id} targeting Player ID:{target_id}, damage:{damage}, recipients:{len(recipients)}")
+    # Proxy Map: Monster Power Name -> Player Ability ID
+    MONSTER_POWER_PROXY_MAP = {
+        "EyeBolt": 57,       # ConcussionBolt (Blue/White projectile)
+        "EyeBoltBig": 57, 
+        "EyeBoltHard": 57,
+        "Fireball": 10,      # FireBlast (Fire projectile)
+        "FireballBig": 10,
+        "PsychicOrb": 54,    # Defiance (Orb visual?) or similar
+        "AcidSpit": 15,      # PoisonCloud/Strike
+    }
+
+    ent_type_data = get_ent_type(npc.get("name", ""))
+    ranged_power_name = ent_type_data.get("RangedPower", "") if ent_type_data else ""
+    
+    # Default to melee (no projectile)
+    power_id = 0
+    has_projectile = False
+
+    # If it has a ranged power name, try to find a proxy ID
+    if ranged_power_name:
+        proxy_id = MONSTER_POWER_PROXY_MAP.get(ranged_power_name)
+        if proxy_id:
+            power_id = proxy_id
+            has_projectile = True
+            print(f"[AI Attack] Mapped '{ranged_power_name}' -> Proxy ID {power_id}")
+        else:
+            print(f"[AI Attack] Warning: No proxy ID for '{ranged_power_name}', using melee fallback")
+
+    
+    print(f"[AI Attack] NPC ID:{npc_id} targeting Player ID:{target_id}, damage:{damage}, power:{power_id}, projectile:{has_projectile}")
     
     # Build power cast packet (0x09)
     bb_cast = BitBuffer(debug=False)
@@ -122,7 +154,7 @@ def broadcast_npc_attack(npc, target_player, level_name, damage):
     tx, ty = get_pos(target_player)
     bb_cast.write_method_24(int(tx))
     bb_cast.write_method_24(int(ty))
-    bb_cast.write_method_15(False)  # has_projectile
+    bb_cast.write_method_15(has_projectile)  # Enable projectile if proxy ID found
     bb_cast.write_method_15(False)  # is_charged
     bb_cast.write_method_15(False)  # has_extra
     bb_cast.write_method_15(False)  # has_flags
@@ -137,13 +169,9 @@ def broadcast_npc_attack(npc, target_player, level_name, damage):
     bb_hit.write_method_24(damage)
     bb_hit.write_method_4(power_id)
     
-    # Let client handle animation based on power_id (reverted override)
-    # If this fails, we can try other overrides later
     bb_hit.write_method_15(False)   # has_animation_override
-    # bb_hit.write_method_9(1)      
-    
-    bb_hit.write_method_15(False)  # has_effect_override
-    bb_hit.write_method_15(False)  # is_critical
+    bb_hit.write_method_15(False)   # has_effect_override
+    bb_hit.write_method_15(False)   # is_critical
     
     hit_payload = bb_hit.to_bytes()
     hit_pkt = struct.pack(">HH", 0x0A, len(hit_payload)) + hit_payload
@@ -178,10 +206,10 @@ def broadcast_npc_attack(npc, target_player, level_name, damage):
             source_session=target_player["session"],
             ent_id=target_id,
             delta=-damage,
-            all_sessions=GS.all_sessions,  # Ideally filter by level
+            all_sessions=GS.all_sessions,
             source_name="NPC_Attack"
         )
-        # Also notify the target's own client (apply_and_broadcast_hp_delta skips source_session)
+        # Also notify the target's own client
         send_hp_update(t_session, target_id, -damage)
 
 
@@ -242,6 +270,17 @@ def run_ai_loop(level_name):
             # Skip dead NPCs
             if npc.get("hp", 1) <= 0 or npc.get("dead", False):
                 continue
+
+            # Skip TreasureChest and stationary/non-combat entities from AI loop
+            ent_name = npc.get("name", "")
+            ent_type_data = get_ent_type(ent_name) if ent_name else None
+            if ent_type_data:
+                behavior = ent_type_data.get("Behavior", "")
+                ent_speed = float(ent_type_data.get("Speed", "10"))
+                # Skip treasure chests, stationary entities, and cannon-type entities
+                # These are client-side AI entities that shouldn't be server-driven
+                if behavior in ("TreasureChest", "GoblinCannon", "NPC", "NPCDummy") or ent_speed <= 0:
+                    continue
             
             # Expire buffs for server NPCs
             buffs = npc.setdefault("buffs", [])
@@ -279,8 +318,12 @@ def run_ai_loop(level_name):
                 abs_dx = abs(closest_dx)
                 abs_dy = abs(closest_dy)
 
+                # Determine attack range: ranged enemies keep distance
+                is_ranged = bool(ent_type_data and ent_type_data.get("RangedPower"))
+                effective_attack_range = RANGED_ATTACK_RANGE if is_ranged else ATTACK_RANGE
+
                 # In attack range - stop and attack
-                if abs_dx <= ATTACK_RANGE and abs_dy <= VERTICAL_TOLERANCE:
+                if abs_dx <= effective_attack_range and abs_dy <= VERTICAL_TOLERANCE:
                     npc["pos_y"] = closest.get("pos_y", closest.get("y", npc["pos_y"]))
                     npc["y"] = npc["pos_y"]
                     npc["b_running"] = False
@@ -372,12 +415,12 @@ def run_ai_loop(level_name):
             if delta_x or delta_y or delta_vx:
                 broadcast_npc_move(npc, level_name, delta_x, delta_y, delta_vx)
 
-        # Log low activity for debugging
-        total_hostile = len(npcs)
-        if total_hostile > 0:
-            activity_ratio = active_attackers / total_hostile
-            if activity_ratio < 0.1:
-                print(f"[AI] Low activity: {active_attackers}/{total_hostile} attackers active in {level_name}")
+        # Low activity logging disabled to reduce spam
+        # total_hostile = len(npcs)
+        # if total_hostile > 0:
+        #     activity_ratio = active_attackers / total_hostile
+        #     if activity_ratio < 0.1:
+        #         print(f"[AI] Low activity: {active_attackers}/{total_hostile} attackers active in {level_name}")
 
 # ─────────────── Thread management ───────────────
 

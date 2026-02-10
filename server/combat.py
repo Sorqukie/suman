@@ -338,6 +338,11 @@ def handle_power_hit(session, data):
             
             # Apply gold find bonus
             base_gold = calculate_npc_gold(ent_name, npc_level)
+            # TreasureChest entities always drop big gold
+            ent_type_for_behavior = get_ent_type(ent_name)
+            if ent_type_for_behavior and ent_type_for_behavior.get("Behavior") == "TreasureChest":
+                player_level = char.get("level", 1) if char else 1
+                base_gold = 500 + (player_level * 20) + random.randint(0, 500)
             gold_amount = get_modified_gold(base_gold, find_bonuses.get("gold_find", 0))
             xp_amount = calculate_npc_exp(ent_name, npc_level)
             if xp_amount > XP_CAP_PER_KILL:

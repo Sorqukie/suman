@@ -110,7 +110,6 @@ def load_npc_data_for_level(level_name: str) -> list:
         if level_name in CLIENT_AI_LEVELS:
             data = [npc for npc in data if npc.get("team") != 2]
 
-
         return data
     except (FileNotFoundError, json.JSONDecodeError) as e:
         print(f"Error loading NPC data for {level_name}: {e}")
