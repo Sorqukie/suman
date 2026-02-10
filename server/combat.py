@@ -256,7 +256,7 @@ def handle_power_hit(session, data):
     # --- Server-Side Drop Logic ---
     from Commands import process_drop_reward
     from game_data import calculate_npc_gold, calculate_npc_exp, get_ent_type, get_random_material_for_realm
-    from game_data import calculate_npc_hp, calculate_npc_gold, get_ent_type, calculate_drop_data, get_gear_id_for_entity
+    from game_data import calculate_npc_hp, calculate_npc_gold, get_ent_type, calculate_drop_data, get_gear_id_for_entity, get_random_gear_id
     from player_stats import calculate_find_bonuses, get_modified_gold, get_modified_drop_chance
     import random
 
@@ -301,11 +301,23 @@ def handle_power_hit(session, data):
 
         # print(f"[Combat] Entity {target_entity_id} HP: {current_hp} -> {new_hp}")
 
-        # Trigger reward ONLY on lethal damage and if not already granted
-        if new_hp <= 0 and current_hp > 0 and not target.get("rewards_granted", False):
-            # Verify it's an enemy (not player/pet/neutral)
-            team = target.get("team", 0)
-            if team == 2 or (not target.get("is_player", False) and team != 1 and team != 3):
+    # Trigger reward ONLY on lethal damage and if not already granted
+    if new_hp <= 0 and current_hp > 0 and not target.get("rewards_granted", False):
+        # Verify it's an enemy (not player/pet/neutral)
+        team = target.get("team", 0)
+        if team == 2 or (not target.get("is_player", False) and team != 1 and team != 3):
+            # Ensure the attacker is this player's entity/pet to avoid stray XP awards
+            attacker = session.entities.get(source_entity_id)
+            if not attacker or attacker.get("team") not in (0, 1) and not attacker.get("is_player", False):
+                return
+            # session-level dedupe to prevent double XP bursts
+                granted = getattr(session, "granted_xp_targets", None)
+                if granted is None:
+                    granted = session.granted_xp_targets = set()
+                if target_entity_id in granted:
+                    return
+                granted.add(target_entity_id)
+
                 target["rewards_granted"] = True
                 target["hp"] = 0
                 
@@ -389,7 +401,10 @@ def handle_power_hit(session, data):
                     if should_drop_gear:
                         specific_gear_id = get_gear_id_for_entity(ent_name)
                         if not specific_gear_id:
-                            # If no valid drops for this specific enemy/realm, cancel the gear drop
+                            # Fall back to class-specific random gear
+                            player_class = (char.get("class") or "").title() if char else None
+                            specific_gear_id = get_random_gear_id(player_class)
+                        if not specific_gear_id:
                             should_drop_gear = False
                 else:
                     should_drop_gear, gear_tier = False, 0

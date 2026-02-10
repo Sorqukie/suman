@@ -105,7 +105,7 @@ def handle_set_level_complete(session, data):
     # Calculate actual kills using authoritative server dungeon tracker when available
     run = GS.dungeon_runs.get(session.current_level)
     if run:
-        actual_kills = len(run.get("killed_ids", []))
+        actual_kills = run.get("killed", 0)
     else:
         # Fallback to client-reported values
         actual_kills = pkt_required_kills - pkt_remaining_kills

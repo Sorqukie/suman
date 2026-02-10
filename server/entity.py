@@ -556,18 +556,38 @@ def handle_entity_full_update(session, data):
                     #print(f"[JOIN] Broadcasted Send_Entity_Data for {ent_dict['name']} → {other.addr}")
 
 def ensure_level_npcs(level_name: str) -> None:
-    if level_name in GS.level_entities:
-        return
-
-    npcs = load_npc_data_for_level(level_name)
     try:
         from level_config import is_dungeon_level  # local import to avoid circulars
     except Exception:
         is_dungeon_level = lambda _: False
 
+    if level_name in GS.level_entities:
+        # Level already loaded — just reset dungeon tracker if needed
+        if is_dungeon_level(level_name):
+            level_map = GS.level_entities[level_name]
+            total_enemies = sum(
+                1 for ent in level_map.values()
+                if ent.get("kind") == "npc" and ent.get("props", {}).get("team") == 2
+            )
+            init_dungeon_run(level_name, total_enemies)
+            # Reset rewards_granted + HP on all enemies so they can be re-killed
+            for ent in level_map.values():
+                props = ent.get("props", {})
+                if props.get("team") == 2:
+                    props.pop("rewards_granted", None)
+                    props.pop("hp", None)
+        return
+
+    npcs = load_npc_data_for_level(level_name)
+
     if is_dungeon_level(level_name):
         total_enemies = sum(1 for npc in npcs if npc.get("team") == 2)
         init_dungeon_run(level_name, total_enemies)
+        # Fresh run: reset kill tracking to avoid stale progress when re-entering
+        run = GS.dungeon_runs.get(level_name)
+        if run:
+            run["killed_ids"] = set()
+            run["last_reset"] = time.time()
 
     level_map = GS.level_entities.setdefault(level_name, {})
 

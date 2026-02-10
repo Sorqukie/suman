@@ -108,7 +108,7 @@ def broadcast_npc_attack(npc, target_player, level_name, damage):
     
     print(f"[AI Attack] NPC ID:{npc_id} targeting Player ID:{target_id}, damage:{damage}, recipients:{len(recipients)}")
     
-    # Build power cast packet (0x2B)
+    # Build power cast packet (0x09)
     bb_cast = BitBuffer(debug=False)
     bb_cast.write_method_4(npc_id)
     bb_cast.write_method_4(power_id)
@@ -123,9 +123,9 @@ def broadcast_npc_attack(npc, target_player, level_name, damage):
     bb_cast.write_method_15(False)  # has_flags
     
     cast_payload = bb_cast.to_bytes()
-    cast_pkt = struct.pack(">HH", 0x2B, len(cast_payload)) + cast_payload
+    cast_pkt = struct.pack(">HH", 0x09, len(cast_payload)) + cast_payload
     
-    # Build power hit packet (0x2A)
+    # Build power hit packet (0x0A)
     bb_hit = BitBuffer(debug=False)
     bb_hit.write_method_4(target_id)
     bb_hit.write_method_4(npc_id)
@@ -141,9 +141,9 @@ def broadcast_npc_attack(npc, target_player, level_name, damage):
     bb_hit.write_method_15(False)  # is_critical
     
     hit_payload = bb_hit.to_bytes()
-    hit_pkt = struct.pack(">HH", 0x2A, len(hit_payload)) + hit_payload
+    hit_pkt = struct.pack(">HH", 0x0A, len(hit_payload)) + hit_payload
     
-    print(f"[AI Attack] Sending cast packet (0x2B, {len(cast_payload)} bytes) and hit packet (0x2A, {len(hit_payload)} bytes)")
+    print(f"[AI Attack] Sending cast packet (0x09, {len(cast_payload)} bytes) and hit packet (0x0A, {len(hit_payload)} bytes)")
     
     # Send to all clients
     for s in recipients:
