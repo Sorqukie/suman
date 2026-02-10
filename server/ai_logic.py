@@ -11,7 +11,7 @@ AI_ENABLED = True
 
 AI_INTERVAL = 0.125
 TIMESTEP = 1 / 60.0
-AGGRO_RADIUS = 400
+AGGRO_RADIUS = 500
 MAX_SPEED = 400.0  # Reduced from 1200 for less sliding
 ACCELERATION = 40.0
 FRICTION = 0.85     # Increased friction (0-1 multiplier approach or constant subtraction)
@@ -253,15 +253,17 @@ def run_ai_loop(level_name):
             npc["pos_x"] = npc.get("pos_x", npc.get("x", 0.0))
             npc["pos_y"] = npc.get("pos_y", npc.get("y", 0.0))
 
-            # Find nearest player
+            # Find nearest player (track dx, dy)
             closest, closest_dist = None, AGGRO_RADIUS + 1
+            closest_dx = closest_dy = 0
             for p in players:
-                # Skip dead players
                 if p.get("dead", False) or p.get("hp", 1) <= 0:
                     continue
                 d = distance(npc, p)
                 if d < closest_dist:
                     closest, closest_dist = p, d
+                    closest_dx = p.get("pos_x", p.get("x", 0)) - npc["pos_x"]
+                    closest_dy = p.get("pos_y", p.get("y", 0)) - npc["pos_y"]
 
             # Save last position for delta calc
             last_x = npc.get("var_959", npc["pos_x"])
@@ -269,8 +271,13 @@ def run_ai_loop(level_name):
             last_vx = npc.get("var_1258", 0)
 
             if closest:
+                abs_dx = abs(closest_dx)
+                abs_dy = abs(closest_dy)
+
                 # In attack range - stop and attack
-                if closest_dist <= ATTACK_RANGE:
+                if abs_dx <= ATTACK_RANGE and abs_dy <= VERTICAL_TOLERANCE:
+                    npc["pos_y"] = closest.get("pos_y", closest.get("y", npc["pos_y"]))
+                    npc["y"] = npc["pos_y"]
                     npc["b_running"] = False
                     npc["velocity_x"] = 0
                     npc["velocity_y"] = 0
@@ -285,14 +292,14 @@ def run_ai_loop(level_name):
                         npc_level = npc.get("level", 1)
                         damage = BASE_NPC_DAMAGE + (npc_level * 2)
                         
-                        print(f"[AI] {npc.get('name', npc.get('id'))} attacking player at distance {closest_dist:.1f}")
+                        print(f"[AI] {npc.get('name', npc.get('id'))} attacking player at dx={abs_dx:.1f}, dy={abs_dy:.1f}")
                         broadcast_npc_attack(npc, closest, level_name, damage)
                     
                     broadcast_npc_move(npc, level_name, 0, 0, 0)
                     continue
 
                 # In aggro range but not attack range - chase
-                elif closest_dist <= AGGRO_RADIUS:
+                elif abs_dx <= AGGRO_RADIUS:
                     npc["b_running"] = True
                     cx = closest.get("pos_x", closest.get("x", 0))
                     cy = closest.get("pos_y", closest.get("y", 0))
@@ -306,9 +313,10 @@ def run_ai_loop(level_name):
                         speed = MAX_SPEED
                         if dist < STOP_DISTANCE:
                             speed = speed * (dist / STOP_DISTANCE)
-                            
+                        
+                        vy_boost = 1.5 if abs_dy > VERTICAL_TOLERANCE else 1.0
                         npc["velocity_x"] = (dx / dist) * speed
-                        npc["velocity_y"] = (dy / dist) * speed
+                        npc["velocity_y"] = (dy / dist) * speed * vy_boost
                     
                     npc["b_left"] = dx < 0
                     npc["brain_state"] = "chasing"
@@ -318,6 +326,25 @@ def run_ai_loop(level_name):
             else:
                 npc["b_running"] = False
                 npc["brain_state"] = "idle"
+
+            # Stuck watchdog: if chasing and not making progress, nudge toward player
+            if npc.get("brain_state") == "chasing" and closest:
+                last_progress_time = npc.get("_last_progress_time", current_time)
+                last_progress_pos = npc.get("_last_progress_pos", (npc["pos_x"], npc["pos_y"]))
+                moved = math.hypot(npc["pos_x"] - last_progress_pos[0], npc["pos_y"] - last_progress_pos[1])
+                if moved >= STALL_MIN_MOVE:
+                    npc["_last_progress_time"] = current_time
+                    npc["_last_progress_pos"] = (npc["pos_x"], npc["pos_y"])
+                elif current_time - last_progress_time > STALL_TIME:
+                    step_x = max(-TELEPORT_STEP, min(TELEPORT_STEP, closest_dx))
+                    npc["pos_x"] += step_x
+                    npc["x"] = npc["pos_x"]
+                    npc["pos_y"] = closest.get("pos_y", closest.get("y", npc["pos_y"]))
+                    npc["y"] = npc["pos_y"]
+                    npc["_last_progress_time"] = current_time
+                    npc["_last_progress_pos"] = (npc["pos_x"], npc["pos_y"])
+                    npc["velocity_x"] = 0
+                    npc["velocity_y"] = 0
 
             update_npc_physics(npc, steps=int(AI_INTERVAL / TIMESTEP))
 

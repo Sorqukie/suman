@@ -270,34 +270,34 @@ def handle_power_hit(session, data):
     elif level:
         target = get_npc_props(level, target_entity_id)
 
-    if target:
-        ent_name = target.get("name")
-        # Initialize HP if missing (Authoritative fallback)
-        if "hp" not in target:
-            # Special initializtion for player from session metadata
-            if target_entity_id == session.clientEntID and hasattr(session, "authoritative_max_hp"):
-                max_hp = session.authoritative_max_hp
-                target["hp"] = max_hp
-                target["max_hp"] = max_hp
-                target["level"] = session.current_char_dict.get("level", 1)
-                target["rewards_granted"] = False
-            else:
-                # Get EntType data for level and scalars
-                ent_type_data = get_ent_type(ent_name) if ent_name else None
-                # Fix: Handle client-spawned entities not in EntTypes.json
-                if ent_type_data is None:
-                    ent_type_data = {}
-                npc_level = int(ent_type_data.get("Level", "1"))
-                
-                max_hp = calculate_npc_hp(ent_name, npc_level)
-                target["hp"] = max_hp
-                target["max_hp"] = max_hp
-                target["level"] = npc_level
-                target["rewards_granted"] = False
-        
-        current_hp = target["hp"]
-        new_hp = current_hp - damage_value
-        target["hp"] = new_hp
+    if not target:
+        return
+
+    ent_name = target.get("name")
+    # Initialize HP if missing (Authoritative fallback)
+    if "hp" not in target:
+        # Special initialization for player from session metadata
+        if target_entity_id == session.clientEntID and hasattr(session, "authoritative_max_hp"):
+            max_hp = session.authoritative_max_hp
+            target["hp"] = max_hp
+            target["max_hp"] = max_hp
+            target["level"] = session.current_char_dict.get("level", 1)
+            target["rewards_granted"] = False
+        else:
+            ent_type_data = get_ent_type(ent_name) if ent_name else None
+            if ent_type_data is None:
+                ent_type_data = {}
+            npc_level = int(ent_type_data.get("Level", "1"))
+            
+            max_hp = calculate_npc_hp(ent_name, npc_level)
+            target["hp"] = max_hp
+            target["max_hp"] = max_hp
+            target["level"] = npc_level
+            target["rewards_granted"] = False
+    
+    current_hp = target["hp"]
+    new_hp = current_hp - damage_value
+    target["hp"] = new_hp
 
         # print(f"[Combat] Entity {target_entity_id} HP: {current_hp} -> {new_hp}")
 
@@ -311,103 +311,96 @@ def handle_power_hit(session, data):
             if not attacker or attacker.get("team") not in (0, 1) and not attacker.get("is_player", False):
                 return
             # session-level dedupe to prevent double XP bursts
-                granted = getattr(session, "granted_xp_targets", None)
-                if granted is None:
-                    granted = session.granted_xp_targets = set()
-                if target_entity_id in granted:
-                    return
-                granted.add(target_entity_id)
+            granted = getattr(session, "granted_xp_targets", None)
+            if granted is None:
+                granted = session.granted_xp_targets = set()
+            if target_entity_id in granted:
+                return
+            granted.add(target_entity_id)
 
-                target["rewards_granted"] = True
-                target["hp"] = 0
+            target["rewards_granted"] = True
+            target["hp"] = 0
+            
+            # Track dungeon kill progress
+            progress = record_dungeon_kill(level, target_entity_id)
+            if progress:
+                for s in GS.all_sessions:
+                    if s.player_spawned and s.current_level == level:
+                        send_quest_progress(s, progress["percent"])
+                        if s.current_char_dict:
+                            s.current_char_dict["questTrackerState"] = progress["percent"]
+            
+            npc_level = target.get("level", 1)
+            
+            # Calculate player's find bonuses from equipped charm runes
+            char = session.current_char_dict
+            find_bonuses = calculate_find_bonuses(char) if char else {"gold_find": 0, "item_find": 0, "craft_find": 0}
+            
+            # Apply gold find bonus
+            base_gold = calculate_npc_gold(ent_name, npc_level)
+            gold_amount = get_modified_gold(base_gold, find_bonuses.get("gold_find", 0))
+            xp_amount = calculate_npc_exp(ent_name, npc_level)
+            if xp_amount > XP_CAP_PER_KILL:
+                print(f"[Combat] XP capped for {ent_name}: {xp_amount} -> {XP_CAP_PER_KILL}")
+                xp_amount = XP_CAP_PER_KILL
+            
+            # Send XP reward immediately
+            send_xp_reward(session, xp_amount)
+            
+            # Add XP to character and check for level up
+            char = session.current_char_dict
+            if char:
+                current_xp = char.get("xp", 0) + xp_amount
+                char["xp"] = current_xp
                 
-                # Track dungeon kill progress
-                progress = record_dungeon_kill(level, target_entity_id)
-                if progress:
-                    for s in GS.all_sessions:
-                        if s.player_spawned and s.current_level == level:
-                            send_quest_progress(s, progress["percent"])
-                            if s.current_char_dict:
-                                s.current_char_dict["questTrackerState"] = progress["percent"]
+                from game_data import get_player_level_from_xp
+                old_level = char.get("level", 1)
+                new_level = get_player_level_from_xp(current_xp)
+                if new_level > old_level:
+                    char["level"] = new_level
+                    print(f"[Combat] {char.get('name', 'Player')} LEVELED UP! {old_level} -> {new_level}")
                 
-                npc_level = target.get("level", 1)
-                
-                # Calculate player's find bonuses from equipped charm runes
-                char = session.current_char_dict
-                find_bonuses = calculate_find_bonuses(char) if char else {"gold_find": 0, "item_find": 0, "craft_find": 0}
-                
-                # Apply gold find bonus
-                base_gold = calculate_npc_gold(ent_name, npc_level)
-                gold_amount = get_modified_gold(base_gold, find_bonuses.get("gold_find", 0))
-                xp_amount = calculate_npc_exp(ent_name, npc_level)
-                if xp_amount > XP_CAP_PER_KILL:
-                    print(f"[Combat] XP capped for {ent_name}: {xp_amount} -> {XP_CAP_PER_KILL}")
-                    xp_amount = XP_CAP_PER_KILL
-                
-                # Send XP reward immediately
-                send_xp_reward(session, xp_amount)
-                
-                # Add XP to character and check for level up
-                # Add XP to character and check for level up
-                char = session.current_char_dict
-                if char:
-                    current_xp = char.get("xp", 0) + xp_amount
-                    char["xp"] = current_xp
-                    
-                    # Auto level-up: calculate level from XP
-                    from game_data import get_player_level_from_xp
-                    old_level = char.get("level", 1)
-                    new_level = get_player_level_from_xp(current_xp)
-                    if new_level > old_level:
-                        char["level"] = new_level
-                        print(f"[Combat] {char.get('name', 'Player')} LEVELED UP! {old_level} -> {new_level}")
-                    
-                    # LOG only
-                    print(f"[Combat] {char.get('name', 'Player')} gained {xp_amount} XP (Total: {current_xp})")
+                print(f"[Combat] {char.get('name', 'Player')} gained {xp_amount} XP (Total: {current_xp})")
 
-                    # SAVE PROGRESS (Fixes reset bug)
-                    save_characters(session.user_id, session.char_list)
-                
-                # Calculate HP gain for globe
-                # Small mobs (Minion) = 15% heal, Big mobs (Lieutenant/Boss) = 40% heal
-                # This scaling triggers the "Big Globe" visual in the client
-                player_max_hp = getattr(session, "authoritative_max_hp", 100)
-                ent_type_for_rank = get_ent_type(ent_name)
-                # Fix: Handle client-spawned entities not in EntTypes.json
-                rank = ent_type_for_rank.get("EntRank", "Minion") if ent_type_for_rank else "Minion"
-                
-                hp_percent = 0.4 if rank in ["Lieutenant", "Boss", "MiniBoss"] else 0.15
-                hp_gain = int(player_max_hp * hp_percent)
-                
-                # Get material drop based on enemy's Realm
-                ent_type_data = get_ent_type(ent_name)
-                realm = ent_type_data.get("Realm", "") if ent_type_data else ""
-                material_id = None
-                
-                # Check if current level is a dungeon
-                # LEVEL_CONFIG[name] = (swf, map_id, base_id, is_dungeon)
-                is_dungeon = LEVEL_CONFIG.get(level, ("", 0, 0, False))[3]
+                save_characters(session.user_id, session.char_list)
+            
+            # Calculate HP gain for globe
+            player_max_hp = getattr(session, "authoritative_max_hp", 100)
+            ent_type_for_rank = get_ent_type(ent_name)
+            rank = ent_type_for_rank.get("EntRank", "Minion") if ent_type_for_rank else "Minion"
+            
+            hp_percent = 0.4 if rank in ["Lieutenant", "Boss", "MiniBoss"] else 0.15
+            hp_gain = int(player_max_hp * hp_percent)
+            
+            # Get material drop based on enemy's Realm
+            ent_type_data = get_ent_type(ent_name)
+            realm = ent_type_data.get("Realm", "") if ent_type_data else ""
+            material_id = None
+            
+            # Check if current level is a dungeon
+            # LEVEL_CONFIG[name] = (swf, map_id, base_id, is_dungeon)
+            is_dungeon = LEVEL_CONFIG.get(level, ("", 0, 0, False))[3]
 
-                # Apply craft find bonus to material drop chance
-                base_material_chance = 0.3  # 30% base chance
-                material_chance = get_modified_drop_chance(base_material_chance, find_bonuses.get("craft_find", 0))
-                if is_dungeon and realm and random.random() < material_chance:
-                    material_id = get_random_material_for_realm(realm)
+            # Apply craft find bonus to material drop chance
+            base_material_chance = 0.3  # 30% base chance
+            material_chance = get_modified_drop_chance(base_material_chance, find_bonuses.get("craft_find", 0))
+            if is_dungeon and realm and random.random() < material_chance:
+                material_id = get_random_material_for_realm(realm)
 
-                # Calculate drops based on difficulty tiers with item find bonus
-                specific_gear_id = None
-                if is_dungeon:
-                    should_drop_gear, gear_tier = calculate_drop_data(ent_name, npc_level, rank, find_bonuses.get("item_find", 0))
-                    if should_drop_gear:
-                        specific_gear_id = get_gear_id_for_entity(ent_name)
-                        if not specific_gear_id:
-                            # Fall back to class-specific random gear
-                            player_class = (char.get("class") or "").title() if char else None
-                            specific_gear_id = get_random_gear_id(player_class)
-                        if not specific_gear_id:
-                            should_drop_gear = False
-                else:
-                    should_drop_gear, gear_tier = False, 0
+            # Calculate drops based on difficulty tiers with item find bonus
+            specific_gear_id = None
+            if is_dungeon:
+                should_drop_gear, gear_tier = calculate_drop_data(ent_name, npc_level, rank, find_bonuses.get("item_find", 0))
+                if should_drop_gear:
+                    specific_gear_id = get_gear_id_for_entity(ent_name)
+                    if not specific_gear_id:
+                        # Fall back to class-specific random gear
+                        player_class = (char.get("class") or "").title() if char else None
+                        specific_gear_id = get_random_gear_id(player_class)
+                    if not specific_gear_id:
+                        should_drop_gear = False
+            else:
+                should_drop_gear, gear_tier = False, 0
 
                 if random.random() < 0.9: 
                     death_x = int(round(target.get("pos_x", target.get("x", 0))))

@@ -580,14 +580,15 @@ def ensure_level_npcs(level_name: str) -> None:
 
     npcs = load_npc_data_for_level(level_name)
 
-    if is_dungeon_level(level_name):
+    if is_dungeon_level(level_name) and level_name != "CraftTown":
         total_enemies = sum(1 for npc in npcs if npc.get("team") == 2)
-        init_dungeon_run(level_name, total_enemies)
-        # Fresh run: reset kill tracking to avoid stale progress when re-entering
-        run = GS.dungeon_runs.get(level_name)
-        if run:
-            run["killed_ids"] = set()
-            run["last_reset"] = time.time()
+        if total_enemies > 0:
+            init_dungeon_run(level_name, total_enemies)
+            # Fresh run: reset kill tracking to avoid stale progress when re-entering
+            run = GS.dungeon_runs.get(level_name)
+            if run:
+                run["killed_ids"] = set()
+                run["last_reset"] = time.time()
 
     level_map = GS.level_entities.setdefault(level_name, {})
 
