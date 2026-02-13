@@ -32,8 +32,42 @@ STALL_MIN_MOVE = 20       # min distance change to consider progress
 STALL_NUDGE_VELOCITY = 220
 DEFAULT_MELEE_POWER_ID = 1693  # DefaultMobMelee fallback
 DEFAULT_RANGED_POWER_ID = 1694  # DefaultMobFireball fallback
+BOSS_SKILL_DEFAULT_COOLDOWN = 7.5
 
 _monster_power_ids = None
+_monster_power_catalog = None
+
+PROXY_POWER_ID_MAP = {
+    "EyeBolt": 57,
+    "EyeBoltBig": 57,
+    "EyeBoltHard": 57,
+    "EyeBoltBigger": 57,
+    "Fireball": 10,
+    "FireballBig": 10,
+    "PsychicOrb": 54,
+    "AcidSpit": 15,
+}
+
+OFFENSIVE_TARGET_METHODS = {
+    "Melee",
+    "Cleave",
+    "Projectile",
+    "Blast",
+    "Charge",
+    "Wave",
+    "RangedAoE",
+    "PBAoE",
+    "Ray",
+    "Nova",
+}
+
+PROJECTILE_STYLE_TARGET_METHODS = {
+    "Projectile",
+    "Wave",
+    "RangedAoE",
+    "Ray",
+    "Blast",
+}
 
 # ─────────────── Core helpers ───────────────
 def get_pos(ent):
@@ -67,16 +101,45 @@ def log_ai_state(npc, state, detail=""):
         npc["_ai_last_state_log_at"] = now
 
 
-def load_monster_power_ids():
+def _extract_tag_text(block_text, tag_name):
+    m = re.search(rf"<{tag_name}>(.*?)</{tag_name}>", block_text)
+    if not m:
+        return None
+    return m.group(1).strip()
+
+
+def _extract_tag_int(block_text, tag_name):
+    text = _extract_tag_text(block_text, tag_name)
+    if text is None:
+        return None
+    m = re.match(r"-?\d+", text)
+    if not m:
+        return None
+    try:
+        return int(m.group(0))
+    except Exception:
+        return None
+
+
+def load_monster_power_catalog():
     """
-    Load monster power-name -> power-id mapping from Game.swz dump once.
+    Load monster power metadata from Game.swz dump once.
+    Returns:
+      {
+        power_name: {
+            "power_id": int,
+            "target_method": str,
+            "range": int|None,
+            "cooldown_ms": int|None,
+        }
+      }
     Falls back to an empty mapping if the file is unavailable.
     """
-    global _monster_power_ids
-    if _monster_power_ids is not None:
-        return _monster_power_ids
+    global _monster_power_catalog
+    if _monster_power_catalog is not None:
+        return _monster_power_catalog
 
-    _monster_power_ids = {}
+    _monster_power_catalog = {}
     swz_path = os.path.normpath(
         os.path.join(
             os.path.dirname(__file__),
@@ -96,36 +159,54 @@ def load_monster_power_ids():
         if start != -1 and end != -1 and end > start:
             text = text[start:end]
 
-        pattern = re.compile(r'<Power\s+PowerName="([^"]+)">\s*<PowerID>(\d+)</PowerID>')
-        for name, pid in pattern.findall(text):
-            _monster_power_ids[name] = int(pid)
+        pattern = re.compile(r'<Power\s+PowerName="([^"]+)">([\s\S]*?)</Power>')
+        for power_name, block in pattern.findall(text):
+            power_id = _extract_tag_int(block, "PowerID")
+            target_method = _extract_tag_text(block, "TargetMethod") or ""
+            power_range = _extract_tag_int(block, "Range")
+            cooldown_ms = _extract_tag_int(block, "CoolDownTime")
+            _monster_power_catalog[power_name] = {
+                "power_id": power_id or 0,
+                "target_method": target_method,
+                "range": power_range,
+                "cooldown_ms": cooldown_ms,
+            }
 
-        print(f"[AI Attack] Loaded {len(_monster_power_ids)} monster power IDs from Game.swz.txt")
+        print(f"[AI Attack] Loaded {len(_monster_power_catalog)} monster power definitions from Game.swz.txt")
     except Exception as e:
-        print(f"[AI Attack] Could not load monster power IDs: {e}")
+        print(f"[AI Attack] Could not load monster power catalog: {e}")
 
+    return _monster_power_catalog
+
+
+def load_monster_power_ids():
+    """
+    Backward-compatible helper for name -> power_id mapping.
+    """
+    global _monster_power_ids
+    if _monster_power_ids is not None:
+        return _monster_power_ids
+
+    catalog = load_monster_power_catalog()
+    _monster_power_ids = {
+        power_name: int(meta.get("power_id", 0))
+        for power_name, meta in catalog.items()
+        if int(meta.get("power_id", 0)) > 0
+    }
     return _monster_power_ids
 
 
-def resolve_npc_power(ent_type_data):
+def resolve_npc_power(ent_type_data, force_melee=False):
     """
     Resolve attack power for NPC cast animation.
     Returns (power_name, power_id, has_projectile).
     """
-    proxy_map = {
-        "EyeBolt": 57,
-        "EyeBoltBig": 57,
-        "EyeBoltHard": 57,
-        "EyeBoltBigger": 57,
-        "Fireball": 10,
-        "FireballBig": 10,
-        "PsychicOrb": 54,
-        "AcidSpit": 15,
-    }
-
     melee_power_name = (ent_type_data or {}).get("MeleePower", "") or ""
     ranged_power_name = (ent_type_data or {}).get("RangedPower", "") or ""
-    selected_power_name = ranged_power_name or melee_power_name
+    if force_melee:
+        selected_power_name = melee_power_name or ranged_power_name
+    else:
+        selected_power_name = ranged_power_name or melee_power_name
     has_projectile = bool(ranged_power_name and selected_power_name == ranged_power_name)
 
     if not selected_power_name:
@@ -136,13 +217,75 @@ def resolve_npc_power(ent_type_data):
     if power_id:
         return selected_power_name, power_id, has_projectile
 
-    proxy_id = proxy_map.get(selected_power_name)
+    proxy_id = PROXY_POWER_ID_MAP.get(selected_power_name)
     if proxy_id:
         return selected_power_name, proxy_id, has_projectile
 
     if has_projectile:
         return selected_power_name, DEFAULT_RANGED_POWER_ID, True
     return selected_power_name, DEFAULT_MELEE_POWER_ID, False
+
+
+def resolve_boss_skill(ent_type_data):
+    """
+    Resolve the first offensive boss skill from EntTypes.Powers.
+    Returns:
+      {
+        "power_name": str,
+        "power_id": int,
+        "has_projectile": bool,
+        "target_method": str,
+        "range": float,
+        "cooldown": float,
+      }
+    or None for non-boss/unusable data.
+    """
+    if not ent_type_data or ent_type_data.get("EntRank") != "Boss":
+        return None
+
+    powers_raw = (ent_type_data.get("Powers", "") or "").strip()
+    if not powers_raw or powers_raw.lower() == "none":
+        return None
+
+    catalog = load_monster_power_catalog()
+    for power_name in [p.strip() for p in powers_raw.split(",") if p.strip()]:
+        meta = catalog.get(power_name, {})
+        target_method = (meta.get("target_method", "") or "").strip()
+        if target_method not in OFFENSIVE_TARGET_METHODS:
+            continue
+
+        power_id = int(meta.get("power_id", 0) or 0)
+        if not power_id:
+            power_id = int(load_monster_power_ids().get(power_name, 0))
+        if not power_id:
+            power_id = int(PROXY_POWER_ID_MAP.get(power_name, 0))
+        if not power_id:
+            continue
+
+        skill_range = meta.get("range")
+        if isinstance(skill_range, int) and skill_range > 0:
+            effective_range = float(skill_range)
+        elif target_method in PROJECTILE_STYLE_TARGET_METHODS:
+            effective_range = float(RANGED_ATTACK_RANGE)
+        else:
+            effective_range = float(ATTACK_RANGE)
+
+        cooldown_ms = meta.get("cooldown_ms")
+        if isinstance(cooldown_ms, int) and cooldown_ms > 0:
+            cooldown_sec = cooldown_ms / 1000.0
+        else:
+            cooldown_sec = BOSS_SKILL_DEFAULT_COOLDOWN
+
+        return {
+            "power_name": power_name,
+            "power_id": power_id,
+            "has_projectile": target_method in PROJECTILE_STYLE_TARGET_METHODS,
+            "target_method": target_method,
+            "range": effective_range,
+            "cooldown": cooldown_sec,
+        }
+
+    return None
 
 def update_npc_physics(npc, dt=TIMESTEP, steps=18):
     vx = npc.get("velocity_x", 0.0)
@@ -205,18 +348,32 @@ def broadcast_remove_buff(entity_id, buff_type_id, instance_id, level_name):
         except Exception as e:
             print(f"[AI Buff] Error sending buff remove to {s.addr}: {e}")
 
-def broadcast_npc_attack(npc, target_player, level_name, damage):
+def broadcast_npc_attack(
+    npc,
+    target_player,
+    level_name,
+    damage,
+    selected_power=None,
+    attack_kind="basic",
+    skill_cooldown_left=0.0,
+):
     """Broadcast NPC attack: power cast + power hit packets."""
     recipients = [s for s in GS.all_sessions if s.player_spawned and s.current_level == level_name]
     
     npc_id = npc["id"]
     target_id = target_player.get("id")
-    ent_type_data = get_ent_type(npc.get("name", ""))
-    power_name, power_id, has_projectile = resolve_npc_power(ent_type_data)
+    if selected_power:
+        power_name = selected_power.get("power_name", "DefaultMobMelee")
+        power_id = int(selected_power.get("power_id", DEFAULT_MELEE_POWER_ID))
+        has_projectile = bool(selected_power.get("has_projectile", False))
+    else:
+        ent_type_data = get_ent_type(npc.get("name", ""))
+        power_name, power_id, has_projectile = resolve_npc_power(ent_type_data)
 
     print(
-        f"[AI Attack] NPC ID:{npc_id} targeting Player ID:{target_id}, "
-        f"damage:{damage}, power:{power_name}({power_id}), projectile:{has_projectile}"
+        f"[AI Attack] kind:{attack_kind} NPC ID:{npc_id} targeting Player ID:{target_id}, "
+        f"damage:{damage}, power:{power_name}({power_id}), projectile:{has_projectile}, "
+        f"skill_cd_left:{max(0.0, float(skill_cooldown_left)):.2f}s"
     )
     
     # Build power cast packet (0x09)
@@ -387,6 +544,16 @@ def run_ai_loop(level_name):
             closest, closest_dist = None, float("inf")
             closest_dx = closest_dy = 0
             is_ranged = bool(ent_type_data and ent_type_data.get("RangedPower"))
+            is_boss = bool(ent_type_data and ent_type_data.get("EntRank") == "Boss")
+            if is_boss:
+                if npc.get("_boss_skill_cached_for") != ent_name:
+                    npc["_boss_skill_data"] = resolve_boss_skill(ent_type_data)
+                    npc["_boss_skill_cached_for"] = ent_name
+                boss_skill = npc.get("_boss_skill_data")
+            else:
+                boss_skill = None
+                npc.pop("_boss_skill_data", None)
+                npc.pop("_boss_skill_cached_for", None)
             aggro_radius = RANGED_AGGRO_RADIUS if is_ranged else MELEE_AGGRO_RADIUS
 
             # Keep chasing the current target once aggroed (up to leash distance).
@@ -435,13 +602,28 @@ def run_ai_loop(level_name):
                 abs_dx = abs(closest_dx)
                 abs_dy = abs(closest_dy)
 
-                # Determine attack range: ranged enemies keep distance.
-                effective_attack_range = RANGED_ATTACK_RANGE if is_ranged else ATTACK_RANGE
                 vertical_tolerance = FLYING_VERTICAL_TOLERANCE if is_flying_enemy(ent_name, ent_type_data) else VERTICAL_TOLERANCE
-                in_attack_range = closest_dist <= effective_attack_range and abs_dy <= vertical_tolerance
+                basic_attack_range = ATTACK_RANGE if is_boss else (RANGED_ATTACK_RANGE if is_ranged else ATTACK_RANGE)
+                in_basic_attack_range = closest_dist <= basic_attack_range and abs_dy <= vertical_tolerance
+
+                in_skill_attack_range = False
+                skill_ready = False
+                skill_cooldown_left = 0.0
+                if boss_skill:
+                    skill_attack_range = float(boss_skill.get("range", ATTACK_RANGE))
+                    in_skill_attack_range = closest_dist <= skill_attack_range and abs_dy <= vertical_tolerance
+                    next_skill_at = float(npc.get("next_skill_at", 0.0))
+                    if next_skill_at - current_mono > 60.0:
+                        next_skill_at = 0.0
+                        npc["next_skill_at"] = 0.0
+                    skill_cooldown_left = max(0.0, next_skill_at - current_mono)
+                    skill_ready = current_mono >= next_skill_at
+
+                # Bosses can attack from skill range only if the skill is ready.
+                in_attack_window = in_basic_attack_range or (in_skill_attack_range and skill_ready)
 
                 # In attack range - stop and attack
-                if in_attack_range:
+                if in_attack_window:
                     npc["pos_y"] = closest.get("pos_y", closest.get("y", npc["pos_y"]))
                     npc["y"] = npc["pos_y"]
                     npc["b_running"] = False
@@ -452,13 +634,37 @@ def run_ai_loop(level_name):
                     npc["velocity_y"] = 0
                     npc["b_left"] = closest["pos_x"] < npc["pos_x"] if "pos_x" in closest else closest.get("x", 0) < npc["pos_x"]
                     npc["brain_state"] = "attacking"
-                    log_ai_state(npc, "attacking", f"dist={closest_dist:.1f}, dy={abs_dy:.1f}, cd={ATTACK_COOLDOWN:.2f}s")
+                    log_ai_state(
+                        npc,
+                        "attacking",
+                        f"dist={closest_dist:.1f}, dy={abs_dy:.1f}, basic={in_basic_attack_range}, "
+                        f"skill={in_skill_attack_range}, skill_ready={skill_ready}, cd={ATTACK_COOLDOWN:.2f}s",
+                    )
                     
                     # Per-monster cooldown (1 second gap) to avoid burst/stall behavior
                     next_attack_at = float(npc.get("next_attack_at", 0.0))
                     if next_attack_at - current_mono > 10.0:
                         next_attack_at = 0.0
                     if current_mono >= next_attack_at:
+                        attack_kind = "basic"
+                        selected_power = None
+                        if boss_skill and in_skill_attack_range and skill_ready:
+                            attack_kind = "skill"
+                            selected_power = {
+                                "power_name": boss_skill["power_name"],
+                                "power_id": boss_skill["power_id"],
+                                "has_projectile": boss_skill["has_projectile"],
+                            }
+                            npc["next_skill_at"] = current_mono + float(boss_skill.get("cooldown", BOSS_SKILL_DEFAULT_COOLDOWN))
+                            skill_cooldown_left = 0.0
+                        elif is_boss:
+                            power_name, power_id, has_projectile = resolve_npc_power(ent_type_data, force_melee=True)
+                            selected_power = {
+                                "power_name": power_name,
+                                "power_id": power_id,
+                                "has_projectile": has_projectile,
+                            }
+
                         npc["next_attack_at"] = current_mono + ATTACK_COOLDOWN
                         active_attackers += 1
                         # Calculate damage based on NPC level
@@ -467,8 +673,21 @@ def run_ai_loop(level_name):
                         
                         npc_name = npc.get('name', npc.get('id'))
                         has_no_jump = npc.get("noJumpAttack", False)
-                        print(f"[AI] {npc_name} attacking player at dist={closest_dist:.1f}, dx={abs_dx:.1f}, dy={abs_dy:.1f} | noJumpAttack={has_no_jump}")
-                        broadcast_npc_attack(npc, closest, level_name, damage)
+                        power_label = selected_power.get("power_name", "auto") if selected_power else "auto"
+                        print(
+                            f"[AI] {npc_name} attack_kind={attack_kind} power={power_label} "
+                            f"dist={closest_dist:.1f}, dx={abs_dx:.1f}, dy={abs_dy:.1f}, "
+                            f"skill_cd_left={skill_cooldown_left:.2f}s | noJumpAttack={has_no_jump}"
+                        )
+                        broadcast_npc_attack(
+                            npc,
+                            closest,
+                            level_name,
+                            damage,
+                            selected_power=selected_power,
+                            attack_kind=attack_kind,
+                            skill_cooldown_left=skill_cooldown_left,
+                        )
                     
                     broadcast_npc_move(npc, level_name, 0, 0, 0)
                     continue
