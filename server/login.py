@@ -18,7 +18,9 @@ from globals import SECRET, _level_add, all_sessions, GS, HOST, PORTS, send_ques
 from level_config import LEVEL_CONFIG, get_spawn_coordinates
 from socials import get_group_for_session, online_group_members, update_session_group_cache, build_group_update_packet
 
-CLIENT_SPAWN_NPC_LEVELS = {"GoblinRiverDungeon"}
+# Keep empty in production so dungeon NPCs are server-spawned and obey
+# server-side movement/combat flags (including no-jump attack behavior).
+CLIENT_SPAWN_NPC_LEVELS = set()
 CLIENT_SPAWN_FALLBACK_SEC = 2.5
 
 def should_client_spawn_npcs(level_name: str, is_dev_client: bool) -> bool:

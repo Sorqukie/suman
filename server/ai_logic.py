@@ -2,6 +2,8 @@ import math
 import time
 import threading
 import struct
+import os
+import re
 from BitBuffer import BitBuffer
 from globals import GS, send_hp_update, get_npc_props
 from combat import apply_and_broadcast_hp_delta
@@ -19,13 +21,17 @@ FRICTION = 0.85     # Increased friction (0-1 multiplier approach or constant su
 STOP_DISTANCE = 50
 ATTACK_RANGE = 140
 RANGED_ATTACK_RANGE = 350  # Ranged enemies stop and shoot from this distance
-ATTACK_COOLDOWN = 1.0  # seconds between attacks
+ATTACK_COOLDOWN = 1.0  # per-monster attack interval (seconds)
 BASE_NPC_DAMAGE = 15  # base damage for NPC attacks
 VERTICAL_TOLERANCE = 140  # allowable vertical diff to attack
 STALL_TIME = 2.0         # seconds before nudging a stuck NPC
 STALL_MIN_MOVE = 20       # min distance change to consider progress
 TELEPORT_STEP = 80        # pixels to nudge toward player when stuck
 TELEPORT_THRESHOLD = 1500  # if farther than this, hard-teleport near player
+DEFAULT_MELEE_POWER_ID = 1693  # DefaultMobMelee fallback
+DEFAULT_RANGED_POWER_ID = 1694  # DefaultMobFireball fallback
+
+_monster_power_ids = None
 
 # ─────────────── Core helpers ───────────────
 def get_pos(ent):
@@ -38,6 +44,84 @@ def distance(a, b):
     ax, ay = get_pos(a)
     bx, by = get_pos(b)
     return math.hypot(ax - bx, ay - by)
+
+
+def load_monster_power_ids():
+    """
+    Load monster power-name -> power-id mapping from Game.swz dump once.
+    Falls back to an empty mapping if the file is unavailable.
+    """
+    global _monster_power_ids
+    if _monster_power_ids is not None:
+        return _monster_power_ids
+
+    _monster_power_ids = {}
+    swz_path = os.path.normpath(
+        os.path.join(
+            os.path.dirname(__file__),
+            "..",
+            "extra-modules",
+            "swz-scripts",
+            "Game.swz.txt",
+        )
+    )
+
+    try:
+        with open(swz_path, "r", encoding="utf-8", errors="ignore") as f:
+            text = f.read()
+
+        start = text.find("<MonsterPowerTypes")
+        end = text.find("</MonsterPowerTypes>")
+        if start != -1 and end != -1 and end > start:
+            text = text[start:end]
+
+        pattern = re.compile(r'<Power\s+PowerName="([^"]+)">\s*<PowerID>(\d+)</PowerID>')
+        for name, pid in pattern.findall(text):
+            _monster_power_ids[name] = int(pid)
+
+        print(f"[AI Attack] Loaded {len(_monster_power_ids)} monster power IDs from Game.swz.txt")
+    except Exception as e:
+        print(f"[AI Attack] Could not load monster power IDs: {e}")
+
+    return _monster_power_ids
+
+
+def resolve_npc_power(ent_type_data):
+    """
+    Resolve attack power for NPC cast animation.
+    Returns (power_name, power_id, has_projectile).
+    """
+    proxy_map = {
+        "EyeBolt": 57,
+        "EyeBoltBig": 57,
+        "EyeBoltHard": 57,
+        "EyeBoltBigger": 57,
+        "Fireball": 10,
+        "FireballBig": 10,
+        "PsychicOrb": 54,
+        "AcidSpit": 15,
+    }
+
+    melee_power_name = (ent_type_data or {}).get("MeleePower", "") or ""
+    ranged_power_name = (ent_type_data or {}).get("RangedPower", "") or ""
+    selected_power_name = ranged_power_name or melee_power_name
+    has_projectile = bool(ranged_power_name and selected_power_name == ranged_power_name)
+
+    if not selected_power_name:
+        return "DefaultMobMelee", DEFAULT_MELEE_POWER_ID, False
+
+    power_id_map = load_monster_power_ids()
+    power_id = power_id_map.get(selected_power_name, 0)
+    if power_id:
+        return selected_power_name, power_id, has_projectile
+
+    proxy_id = proxy_map.get(selected_power_name)
+    if proxy_id:
+        return selected_power_name, proxy_id, has_projectile
+
+    if has_projectile:
+        return selected_power_name, DEFAULT_RANGED_POWER_ID, True
+    return selected_power_name, DEFAULT_MELEE_POWER_ID, False
 
 def update_npc_physics(npc, dt=TIMESTEP, steps=18):
     vx = npc.get("velocity_x", 0.0)
@@ -66,17 +150,13 @@ def broadcast_npc_move(npc, level_name, delta_x, delta_y, delta_vx):
     bb.write_method_45(int(delta_x))
     bb.write_method_45(int(delta_y))
     bb.write_method_45(int(delta_vx))
-    bb.write_method_6(0, 2)
+    bb.write_method_6(int(npc.get("entState", 0)), 2)
     bb.write_method_15(npc.get("b_left", False))
     bb.write_method_15(npc.get("b_running", False))
-    
-    # Try setting the 3rd flag for 'Attacking' (or 'Active') state
-    is_attacking = npc.get("brain_state") == "attacking"
-    bb.write_method_15(is_attacking) 
-    
-    bb.write_method_15(False)
-    bb.write_method_15(False)
-    bb.write_method_15(False)
+    bb.write_method_15(npc.get("b_jumping", False))
+    bb.write_method_15(npc.get("b_dropping", False))
+    bb.write_method_15(npc.get("b_backpedal", False))
+    bb.write_method_15(False)  # is_airborne; server AI currently doesn't use airborne velocity
 
     payload = bb.to_bytes()
     pkt = struct.pack(">HH", 0x07, len(payload)) + payload
@@ -110,51 +190,28 @@ def broadcast_npc_attack(npc, target_player, level_name, damage):
     
     npc_id = npc["id"]
     target_id = target_player.get("id")
-    # Resolving Power ID to fix client crash (0x09 requires valid int ID)
-    # Server data lacks IDs for monster powers like "EyeBolt", so we map them 
-    # to visually similar Player Ability IDs.
-    
-    # Proxy Map: Monster Power Name -> Player Ability ID
-    MONSTER_POWER_PROXY_MAP = {
-        "EyeBolt": 57,       # ConcussionBolt (Blue/White projectile)
-        "EyeBoltBig": 57, 
-        "EyeBoltHard": 57,
-        "Fireball": 10,      # FireBlast (Fire projectile)
-        "FireballBig": 10,
-        "PsychicOrb": 54,    # Defiance (Orb visual?) or similar
-        "AcidSpit": 15,      # PoisonCloud/Strike
-    }
-
     ent_type_data = get_ent_type(npc.get("name", ""))
-    ranged_power_name = ent_type_data.get("RangedPower", "") if ent_type_data else ""
-    
-    # Default to melee (no projectile)
-    power_id = 0
-    has_projectile = False
+    power_name, power_id, has_projectile = resolve_npc_power(ent_type_data)
 
-    # If it has a ranged power name, try to find a proxy ID
-    if ranged_power_name:
-        proxy_id = MONSTER_POWER_PROXY_MAP.get(ranged_power_name)
-        if proxy_id:
-            power_id = proxy_id
-            has_projectile = True
-            print(f"[AI Attack] Mapped '{ranged_power_name}' -> Proxy ID {power_id}")
-        else:
-            print(f"[AI Attack] Warning: No proxy ID for '{ranged_power_name}', using melee fallback")
-
-    
-    print(f"[AI Attack] NPC ID:{npc_id} targeting Player ID:{target_id}, damage:{damage}, power:{power_id}, projectile:{has_projectile}")
+    print(
+        f"[AI Attack] NPC ID:{npc_id} targeting Player ID:{target_id}, "
+        f"damage:{damage}, power:{power_name}({power_id}), projectile:{has_projectile}"
+    )
     
     # Build power cast packet (0x09)
     bb_cast = BitBuffer(debug=False)
     bb_cast.write_method_4(npc_id)
     bb_cast.write_method_4(power_id)
-    bb_cast.write_method_15(False)  # has_target_entity
-    bb_cast.write_method_15(True)   # has_target_pos
-    tx, ty = get_pos(target_player)
-    bb_cast.write_method_24(int(tx))
-    bb_cast.write_method_24(int(ty))
-    bb_cast.write_method_15(has_projectile)  # Enable projectile if proxy ID found
+    bb_cast.write_method_15(bool(target_id))  # has_target_entity
+    bb_cast.write_method_15(has_projectile)   # has_target_pos
+    if has_projectile:
+        tx, ty = get_pos(target_player)
+        bb_cast.write_method_45(int(tx))
+        bb_cast.write_method_45(int(ty))
+    bb_cast.write_method_15(has_projectile)   # has_projectile
+    if has_projectile:
+        projectile_id = ((npc_id & 0xFFFF) << 12) | (int(time.time() * 1000) & 0xFFF)
+        bb_cast.write_method_4(projectile_id)
     bb_cast.write_method_15(False)  # is_charged
     bb_cast.write_method_15(False)  # has_extra
     bb_cast.write_method_15(False)  # has_flags
@@ -222,6 +279,7 @@ def run_ai_loop(level_name):
         time.sleep(AI_INTERVAL)
 
         current_time = time.time()
+        current_mono = time.monotonic()
 
         level_map = GS.level_entities.get(level_name, {})
 
@@ -334,21 +392,28 @@ def run_ai_loop(level_name):
                     npc["pos_y"] = closest.get("pos_y", closest.get("y", npc["pos_y"]))
                     npc["y"] = npc["pos_y"]
                     npc["b_running"] = False
+                    npc["b_jumping"] = False
+                    npc["b_dropping"] = False
+                    npc["b_backpedal"] = False
                     npc["velocity_x"] = 0
                     npc["velocity_y"] = 0
                     npc["b_left"] = closest["pos_x"] < npc["pos_x"] if "pos_x" in closest else closest.get("x", 0) < npc["pos_x"]
                     npc["brain_state"] = "attacking"
                     
-                    # Check attack cooldown
-                    last_attack = npc.get("last_attack_time", 0)
-                    if current_time - last_attack >= ATTACK_COOLDOWN:
-                        npc["last_attack_time"] = current_time
+                    # Per-monster cooldown (1 second gap) to avoid burst/stall behavior
+                    next_attack_at = float(npc.get("next_attack_at", 0.0))
+                    if next_attack_at - current_mono > 10.0:
+                        next_attack_at = 0.0
+                    if current_mono >= next_attack_at:
+                        npc["next_attack_at"] = current_mono + ATTACK_COOLDOWN
                         active_attackers += 1
                         # Calculate damage based on NPC level
                         npc_level = npc.get("level", 1)
                         damage = BASE_NPC_DAMAGE + (npc_level * 2)
                         
-                        print(f"[AI] {npc.get('name', npc.get('id'))} attacking player at dx={abs_dx:.1f}, dy={abs_dy:.1f}")
+                        npc_name = npc.get('name', npc.get('id'))
+                        has_no_jump = npc.get("noJumpAttack", False)
+                        print(f"[AI] {npc_name} attacking player at dx={abs_dx:.1f}, dy={abs_dy:.1f} | noJumpAttack={has_no_jump}")
                         broadcast_npc_attack(npc, closest, level_name, damage)
                     
                     broadcast_npc_move(npc, level_name, 0, 0, 0)
@@ -357,6 +422,9 @@ def run_ai_loop(level_name):
                 # In aggro range but not attack range - chase
                 else:
                     npc["b_running"] = True
+                    npc["b_jumping"] = False
+                    npc["b_dropping"] = False
+                    npc["b_backpedal"] = False
                     cx = closest.get("pos_x", closest.get("x", 0))
                     cy = closest.get("pos_y", closest.get("y", 0))
                     
@@ -378,6 +446,9 @@ def run_ai_loop(level_name):
                     npc["brain_state"] = "chasing"
             else:
                 npc["b_running"] = False
+                npc["b_jumping"] = False
+                npc["b_dropping"] = False
+                npc["b_backpedal"] = False
                 npc["brain_state"] = "idle"
 
             # Stuck watchdog: if chasing and not making progress, nudge toward player

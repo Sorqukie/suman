@@ -119,6 +119,13 @@ def Send_Entity_Data(entity: Dict[str, Any]) -> bytes:
     bb = BitBuffer(debug=True)
     bb.write_method_4(entity['id'])
     bb.write_method_13(entity['name'])
+    
+    # Log entity being sent
+    has_no_jump = entity.get("noJumpAttack", False)
+    ent_name = entity.get('name', 'Unknown')
+    if has_no_jump:
+        print(f"[Entity Send] {ent_name} (ID: {entity['id']}) with noJumpAttack=True")
+    
     if entity.get("is_player", False):
         bb.write_method_6(1, 1)
         bb.write_method_13(entity.get("class", ""))
@@ -227,6 +234,10 @@ def Send_Entity_Data(entity: Dict[str, Any]) -> bytes:
 
     bb.write_method_6(entity.get("entState", 0), Entity.const_316)
     bb.write_method_6(1 if entity.get("facing_left", False) else 0, 1)
+    
+    # Send noJumpAttack flag for monsters to prevent jumping during attacks
+    bb.write_method_6(1 if entity.get("noJumpAttack", False) else 0, 1)
+    
     if entity.get('is_player', False):
 
         level = entity.get("level", 0)
