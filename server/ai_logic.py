@@ -93,6 +93,9 @@ def log_ai_state(npc, state, detail=""):
     now = time.monotonic()
     last_logged_at = float(npc.get("_ai_last_state_log_at", 0.0))
     if state != prev_state or (now - last_logged_at) >= 4.0:
+        if state == "idle" and prev_state == "idle":
+            npc["_ai_last_state_log_at"] = now
+            return
         npc_name = npc.get("name", "Unknown")
         npc_id = npc.get("id", 0)
         suffix = f" | {detail}" if detail else ""
