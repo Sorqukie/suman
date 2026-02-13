@@ -33,7 +33,10 @@ def _is_dungeon_level_for_runtime(level_name: str) -> bool:
     return level_config[3] and level_name != "CraftTown"
 
 def _spawn_server_level_npcs_for_session(session, force_reload: bool):
-    ensure_level_npcs(session.current_level, force_reload=force_reload)
+    # Only spawn server NPCs for non-dungeon levels. 
+    # Dungeon levels use client-side cue spawning now.
+    if not _is_dungeon_level_for_runtime(session.current_level):
+        ensure_level_npcs(session.current_level, force_reload=force_reload)
 
     if _is_dungeon_level_for_runtime(session.current_level):
         reset_dungeon_run(session.current_level)
