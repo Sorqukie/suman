@@ -274,6 +274,9 @@ def handle_power_hit(session, data):
         return
 
     ent_name = target.get("name")
+    ent_type_for_behavior = get_ent_type(ent_name) if ent_name else None
+    behavior_name = ent_type_for_behavior.get("Behavior", "") if ent_type_for_behavior else ""
+    is_treasure_chest = behavior_name == "TreasureChest" or (ent_name or "").startswith("TreasureChest")
     # Initialize HP if missing (Authoritative fallback)
     if "hp" not in target:
         # Special initialization for player from session metadata
@@ -290,12 +293,22 @@ def handle_power_hit(session, data):
             npc_level = int(ent_type_data.get("Level", "1"))
             
             max_hp = calculate_npc_hp(ent_name, npc_level)
+            # Treasure chests in data can resolve to 0 HP (Level 0 + tiny HitPoints scalar),
+            # but they should still break on hit and always drop gold.
+            if is_treasure_chest and max_hp <= 0:
+                max_hp = 1
             target["hp"] = max_hp
             target["max_hp"] = max_hp
             target["level"] = npc_level
             target["rewards_granted"] = False
     
     current_hp = target["hp"]
+    # NPC can be alive again while an old rewards flag is still set (respawned without full reset).
+    if current_hp > 0 and target.get("rewards_granted", False):
+        target["rewards_granted"] = False
+    # If a chest was spawned/loaded with 0 HP, treat the first incoming hit as lethal.
+    if is_treasure_chest and current_hp <= 0 and not target.get("rewards_granted", False):
+        current_hp = 1
     new_hp = current_hp - damage_value
     target["hp"] = new_hp
 
@@ -310,19 +323,15 @@ def handle_power_hit(session, data):
             attacker = session.entities.get(source_entity_id)
             if not attacker or attacker.get("team") not in (0, 1) and not attacker.get("is_player", False):
                 return
-            # session-level dedupe to prevent double XP bursts
-            granted = getattr(session, "granted_xp_targets", None)
-            if granted is None:
-                granted = session.granted_xp_targets = set()
-            if target_entity_id in granted:
-                return
-            granted.add(target_entity_id)
-
             target["rewards_granted"] = True
             target["hp"] = 0
-            
+            target["death_count"] = int(target.get("death_count", 0)) + 1
+            death_count = target["death_count"]
+
             # Track dungeon kill progress
-            progress = record_dungeon_kill(level, target_entity_id)
+            progress = None
+            if not is_treasure_chest:
+                progress = record_dungeon_kill(level, target_entity_id)
             if progress:
                 for s in GS.all_sessions:
                     if s.player_spawned and s.current_level == level:
@@ -338,23 +347,23 @@ def handle_power_hit(session, data):
             
             # Apply gold find bonus
             base_gold = calculate_npc_gold(ent_name, npc_level)
-            # TreasureChest entities always drop big gold
-            ent_type_for_behavior = get_ent_type(ent_name)
-            if ent_type_for_behavior and ent_type_for_behavior.get("Behavior") == "TreasureChest":
+            # TreasureChest entities always drop big gold and are loot-only.
+            if is_treasure_chest:
                 player_level = char.get("level", 1) if char else 1
                 base_gold = 500 + (player_level * 20) + random.randint(0, 500)
             gold_amount = get_modified_gold(base_gold, find_bonuses.get("gold_find", 0))
-            xp_amount = calculate_npc_exp(ent_name, npc_level)
+            xp_amount = 0 if is_treasure_chest else calculate_npc_exp(ent_name, npc_level)
             if xp_amount > XP_CAP_PER_KILL:
                 print(f"[Combat] XP capped for {ent_name}: {xp_amount} -> {XP_CAP_PER_KILL}")
                 xp_amount = XP_CAP_PER_KILL
             
             # Send XP reward immediately
-            send_xp_reward(session, xp_amount)
+            if xp_amount > 0:
+                send_xp_reward(session, xp_amount)
             
             # Add XP to character and check for level up
             char = session.current_char_dict
-            if char:
+            if char and xp_amount > 0:
                 current_xp = char.get("xp", 0) + xp_amount
                 char["xp"] = current_xp
                 
@@ -375,7 +384,7 @@ def handle_power_hit(session, data):
             rank = ent_type_for_rank.get("EntRank", "Minion") if ent_type_for_rank else "Minion"
             
             hp_percent = 0.4 if rank in ["Lieutenant", "Boss", "MiniBoss"] else 0.15
-            hp_gain = int(player_max_hp * hp_percent)
+            hp_gain = 0 if is_treasure_chest else int(player_max_hp * hp_percent)
             
             # Get material drop based on enemy's Realm
             ent_type_data = get_ent_type(ent_name)
@@ -389,12 +398,14 @@ def handle_power_hit(session, data):
             # Apply craft find bonus to material drop chance
             base_material_chance = 0.3  # 30% base chance
             material_chance = get_modified_drop_chance(base_material_chance, find_bonuses.get("craft_find", 0))
-            if is_dungeon and realm and random.random() < material_chance:
+            if not is_treasure_chest and is_dungeon and realm and random.random() < material_chance:
                 material_id = get_random_material_for_realm(realm)
 
             # Calculate drops based on difficulty tiers with item find bonus
             specific_gear_id = None
-            if is_dungeon:
+            if is_treasure_chest:
+                should_drop_gear, gear_tier = False, 0
+            elif is_dungeon:
                 should_drop_gear, gear_tier = calculate_drop_data(ent_name, npc_level, rank, find_bonuses.get("item_find", 0))
                 if should_drop_gear:
                     specific_gear_id = get_gear_id_for_entity(ent_name)
@@ -420,7 +431,8 @@ def handle_power_hit(session, data):
                 gear_tier=gear_tier,
                 material_id=material_id,
                 target_id=target_entity_id,
-                specific_gear_id=specific_gear_id
+                specific_gear_id=specific_gear_id,
+                reward_nonce=death_count,
             )
             print(f"[Combat] Lethal on {ent_name} ({rank}, Realm={realm}). Dropping {gold_amount} Gold, {hp_gain} HP, XP={xp_amount}, Material={material_id}.")
 

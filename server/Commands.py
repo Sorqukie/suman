@@ -1187,7 +1187,19 @@ def handle_grant_reward(session, data):
     
     print(f"Granted Reward Request for {source_id}: XP={exp}, Gold={gold}, Item={drop_gear}")
 
-def process_drop_reward(session, x, y, gold=0, hp_gain=0, drop_gear=False, material_id=0, target_id=0, gear_tier=0, specific_gear_id=None):
+def process_drop_reward(
+    session,
+    x,
+    y,
+    gold=0,
+    hp_gain=0,
+    drop_gear=False,
+    material_id=0,
+    target_id=0,
+    gear_tier=0,
+    specific_gear_id=None,
+    reward_nonce=None,
+):
     # Normalize coordinates to ints for BitBuffer writers
     x = int(round(x))
     y = int(round(y))
@@ -1199,7 +1211,10 @@ def process_drop_reward(session, x, y, gold=0, hp_gain=0, drop_gear=False, mater
 
     # Deduplication check
     if target_id != 0:
-        reward_key = (session.current_level, target_id)
+        if reward_nonce is None:
+            reward_key = (session.current_level, target_id)
+        else:
+            reward_key = (session.current_level, target_id, int(reward_nonce))
         if reward_key in session.processed_reward_sources:
             return
         session.processed_reward_sources.add(reward_key)

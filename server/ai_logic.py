@@ -220,6 +220,7 @@ def run_ai_loop(level_name):
 
     while True:
         time.sleep(AI_INTERVAL)
+
         current_time = time.time()
 
         level_map = GS.level_entities.get(level_name, {})
@@ -270,10 +271,16 @@ def run_ai_loop(level_name):
             # Skip dead NPCs
             if npc.get("hp", 1) <= 0 or npc.get("dead", False):
                 continue
+            # Client-spawned entities are controlled by SWF logic, not server AI.
+            if npc.get("client_spawned", False):
+                continue
 
             # Skip TreasureChest and stationary/non-combat entities from AI loop
             ent_name = npc.get("name", "")
             ent_type_data = get_ent_type(ent_name) if ent_name else None
+            ent_name_l = ent_name.lower() if ent_name else ""
+            if "treasurechest" in ent_name_l:
+                continue
             if ent_type_data:
                 behavior = ent_type_data.get("Behavior", "")
                 ent_speed = float(ent_type_data.get("Speed", "10"))

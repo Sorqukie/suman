@@ -441,6 +441,7 @@ def handle_entity_full_update(session, data):
         "pos_y": pos_y,
         "velocity_x": velocity_x,
         "ent_name": ent_name,
+        "name": ent_name,
         "team": team,
         "is_player": is_player,
         "render_depth_offset": y_offset,
@@ -460,6 +461,9 @@ def handle_entity_full_update(session, data):
 
     # Update server-side map
     session.entities[entity_id] = props
+    if not is_player and not getattr(session, "client_spawn_confirmed", False):
+        session.client_spawn_confirmed = True
+        print(f"[{session.addr}] [PKT08] Client-spawn NPC detected in {session.current_level}: {ent_name} ({entity_id})")
 
     level = session.current_level
     level_map = GS.level_entities.setdefault(level, {})
@@ -486,6 +490,7 @@ def handle_entity_full_update(session, data):
             "facing_left": b_left,
             "health_delta": 0,
             "buffs": [],
+            "client_spawned": not is_player,
         },
     }
 
