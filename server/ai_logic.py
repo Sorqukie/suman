@@ -14,20 +14,22 @@ AI_ENABLED = True
 
 AI_INTERVAL = 0.125
 TIMESTEP = 1 / 60.0
-AGGRO_RADIUS = 700
+MELEE_AGGRO_RADIUS = 320
+RANGED_AGGRO_RADIUS = 520
+LEASH_RADIUS = 1800
 MAX_SPEED = 400.0  # Reduced from 1200 for less sliding
 ACCELERATION = 40.0
 FRICTION = 0.85     # Increased friction (0-1 multiplier approach or constant subtraction)
 STOP_DISTANCE = 50
-ATTACK_RANGE = 140
-RANGED_ATTACK_RANGE = 350  # Ranged enemies stop and shoot from this distance
+ATTACK_RANGE = 95
+RANGED_ATTACK_RANGE = 300  # Ranged enemies stop and shoot from this distance
 ATTACK_COOLDOWN = 1.0  # per-monster attack interval (seconds)
 BASE_NPC_DAMAGE = 15  # base damage for NPC attacks
-VERTICAL_TOLERANCE = 140  # allowable vertical diff to attack
+VERTICAL_TOLERANCE = 120  # allowable vertical diff to attack
+FLYING_VERTICAL_TOLERANCE = 240
 STALL_TIME = 2.0         # seconds before nudging a stuck NPC
 STALL_MIN_MOVE = 20       # min distance change to consider progress
-TELEPORT_STEP = 80        # pixels to nudge toward player when stuck
-TELEPORT_THRESHOLD = 1500  # if farther than this, hard-teleport near player
+STALL_NUDGE_VELOCITY = 220
 DEFAULT_MELEE_POWER_ID = 1693  # DefaultMobMelee fallback
 DEFAULT_RANGED_POWER_ID = 1694  # DefaultMobFireball fallback
 
@@ -44,6 +46,25 @@ def distance(a, b):
     ax, ay = get_pos(a)
     bx, by = get_pos(b)
     return math.hypot(ax - bx, ay - by)
+
+
+def is_flying_enemy(ent_name, ent_type_data):
+    name_l = (ent_name or "").lower()
+    behavior_l = ((ent_type_data or {}).get("Behavior", "") or "").lower()
+    return "fly" in name_l or "ghost" in name_l or "air" in behavior_l
+
+
+def log_ai_state(npc, state, detail=""):
+    prev_state = npc.get("_ai_last_state")
+    now = time.monotonic()
+    last_logged_at = float(npc.get("_ai_last_state_log_at", 0.0))
+    if state != prev_state or (now - last_logged_at) >= 4.0:
+        npc_name = npc.get("name", "Unknown")
+        npc_id = npc.get("id", 0)
+        suffix = f" | {detail}" if detail else ""
+        print(f"[AI State] {npc_name}#{npc_id} -> {state}{suffix}")
+        npc["_ai_last_state"] = state
+        npc["_ai_last_state_log_at"] = now
 
 
 def load_monster_power_ids():
@@ -363,16 +384,47 @@ def run_ai_loop(level_name):
             npc["pos_y"] = npc.get("pos_y", npc.get("y", 0.0))
 
             # Find nearest player (track dx, dy)
-            closest, closest_dist = None, AGGRO_RADIUS + 1
+            closest, closest_dist = None, float("inf")
             closest_dx = closest_dy = 0
-            for p in players:
-                if p.get("dead", False) or p.get("hp", 1) <= 0:
-                    continue
-                d = distance(npc, p)
-                if d < closest_dist:
-                    closest, closest_dist = p, d
-                    closest_dx = p.get("pos_x", p.get("x", 0)) - npc["pos_x"]
-                    closest_dy = p.get("pos_y", p.get("y", 0)) - npc["pos_y"]
+            is_ranged = bool(ent_type_data and ent_type_data.get("RangedPower"))
+            aggro_radius = RANGED_AGGRO_RADIUS if is_ranged else MELEE_AGGRO_RADIUS
+
+            # Keep chasing the current target once aggroed (up to leash distance).
+            aggro_target_id = npc.get("aggro_target_id")
+            if aggro_target_id:
+                target = next(
+                    (
+                        p for p in players
+                        if p.get("id") == aggro_target_id and not p.get("dead", False) and p.get("hp", 1) > 0
+                    ),
+                    None,
+                )
+                if target:
+                    dx = target.get("pos_x", target.get("x", 0)) - npc["pos_x"]
+                    dy = target.get("pos_y", target.get("y", 0)) - npc["pos_y"]
+                    d = math.hypot(dx, dy)
+                    if d <= LEASH_RADIUS:
+                        closest, closest_dist = target, d
+                        closest_dx, closest_dy = dx, dy
+                    else:
+                        npc.pop("aggro_target_id", None)
+                else:
+                    npc.pop("aggro_target_id", None)
+
+            # Acquire a new target only when a player is actually nearby.
+            if not closest:
+                for p in players:
+                    if p.get("dead", False) or p.get("hp", 1) <= 0:
+                        continue
+                    dx = p.get("pos_x", p.get("x", 0)) - npc["pos_x"]
+                    dy = p.get("pos_y", p.get("y", 0)) - npc["pos_y"]
+                    d = math.hypot(dx, dy)
+                    if d <= aggro_radius and d < closest_dist:
+                        closest, closest_dist = p, d
+                        closest_dx, closest_dy = dx, dy
+
+                if closest:
+                    npc["aggro_target_id"] = closest["id"]
 
             # Save last position for delta calc
             last_x = npc.get("var_959", npc["pos_x"])
@@ -383,12 +435,13 @@ def run_ai_loop(level_name):
                 abs_dx = abs(closest_dx)
                 abs_dy = abs(closest_dy)
 
-                # Determine attack range: ranged enemies keep distance
-                is_ranged = bool(ent_type_data and ent_type_data.get("RangedPower"))
+                # Determine attack range: ranged enemies keep distance.
                 effective_attack_range = RANGED_ATTACK_RANGE if is_ranged else ATTACK_RANGE
+                vertical_tolerance = FLYING_VERTICAL_TOLERANCE if is_flying_enemy(ent_name, ent_type_data) else VERTICAL_TOLERANCE
+                in_attack_range = closest_dist <= effective_attack_range and abs_dy <= vertical_tolerance
 
                 # In attack range - stop and attack
-                if abs_dx <= effective_attack_range and abs_dy <= VERTICAL_TOLERANCE:
+                if in_attack_range:
                     npc["pos_y"] = closest.get("pos_y", closest.get("y", npc["pos_y"]))
                     npc["y"] = npc["pos_y"]
                     npc["b_running"] = False
@@ -399,6 +452,7 @@ def run_ai_loop(level_name):
                     npc["velocity_y"] = 0
                     npc["b_left"] = closest["pos_x"] < npc["pos_x"] if "pos_x" in closest else closest.get("x", 0) < npc["pos_x"]
                     npc["brain_state"] = "attacking"
+                    log_ai_state(npc, "attacking", f"dist={closest_dist:.1f}, dy={abs_dy:.1f}, cd={ATTACK_COOLDOWN:.2f}s")
                     
                     # Per-monster cooldown (1 second gap) to avoid burst/stall behavior
                     next_attack_at = float(npc.get("next_attack_at", 0.0))
@@ -413,7 +467,7 @@ def run_ai_loop(level_name):
                         
                         npc_name = npc.get('name', npc.get('id'))
                         has_no_jump = npc.get("noJumpAttack", False)
-                        print(f"[AI] {npc_name} attacking player at dx={abs_dx:.1f}, dy={abs_dy:.1f} | noJumpAttack={has_no_jump}")
+                        print(f"[AI] {npc_name} attacking player at dist={closest_dist:.1f}, dx={abs_dx:.1f}, dy={abs_dy:.1f} | noJumpAttack={has_no_jump}")
                         broadcast_npc_attack(npc, closest, level_name, damage)
                     
                     broadcast_npc_move(npc, level_name, 0, 0, 0)
@@ -434,22 +488,31 @@ def run_ai_loop(level_name):
                     # Normalize and apply speed
                     dist = math.hypot(dx, dy)
                     if dist > 0:
-                        speed = MAX_SPEED
+                        ent_speed = float((ent_type_data or {}).get("Speed", 9.0))
+                        speed = max(160.0, min(MAX_SPEED, ent_speed * 45.0))
                         if dist < STOP_DISTANCE:
                             speed = speed * (dist / STOP_DISTANCE)
                         
-                        vy_boost = 1.5 if abs_dy > VERTICAL_TOLERANCE else 1.0
+                        vy_boost = 1.5 if abs_dy > vertical_tolerance else 1.0
                         npc["velocity_x"] = (dx / dist) * speed
                         npc["velocity_y"] = (dy / dist) * speed * vy_boost
+                    else:
+                        npc["velocity_x"] = 0
+                        npc["velocity_y"] = 0
                     
                     npc["b_left"] = dx < 0
                     npc["brain_state"] = "chasing"
+                    log_ai_state(npc, "chasing", f"dist={closest_dist:.1f}, aggro={aggro_radius}")
             else:
                 npc["b_running"] = False
                 npc["b_jumping"] = False
                 npc["b_dropping"] = False
                 npc["b_backpedal"] = False
+                npc["velocity_x"] = 0
+                npc["velocity_y"] = 0
                 npc["brain_state"] = "idle"
+                npc.pop("aggro_target_id", None)
+                log_ai_state(npc, "idle")
 
             # Stuck watchdog: if chasing and not making progress, nudge toward player
             if npc.get("brain_state") == "chasing" and closest:
@@ -459,25 +522,12 @@ def run_ai_loop(level_name):
                 if moved >= STALL_MIN_MOVE:
                     npc["_last_progress_time"] = current_time
                     npc["_last_progress_pos"] = (npc["pos_x"], npc["pos_y"])
-                elif current_time - last_progress_time > STALL_TIME:
-                    step_x = max(-TELEPORT_STEP, min(TELEPORT_STEP, closest_dx))
-                    npc["pos_x"] += step_x
-                    npc["x"] = npc["pos_x"]
-                    npc["pos_y"] = closest.get("pos_y", closest.get("y", npc["pos_y"]))
-                    npc["y"] = npc["pos_y"]
+                elif current_time - last_progress_time > STALL_TIME and closest_dist <= LEASH_RADIUS:
+                    # Velocity nudge only; avoid teleporting enemies near the player.
+                    npc["velocity_x"] = STALL_NUDGE_VELOCITY if closest_dx > 0 else -STALL_NUDGE_VELOCITY
+                    npc["velocity_y"] = max(-STALL_NUDGE_VELOCITY, min(STALL_NUDGE_VELOCITY, closest_dy))
                     npc["_last_progress_time"] = current_time
                     npc["_last_progress_pos"] = (npc["pos_x"], npc["pos_y"])
-                    npc["velocity_x"] = 0
-                    npc["velocity_y"] = 0
-
-            # If very far, hard-teleport near player to keep action going
-            if closest_dist > TELEPORT_THRESHOLD:
-                npc["pos_x"] = closest.get("pos_x", closest.get("x", npc["pos_x"])) + max(-120, min(120, closest_dx))
-                npc["pos_y"] = closest.get("pos_y", closest.get("y", npc["pos_y"]))
-                npc["x"] = npc["pos_x"]
-                npc["y"] = npc["pos_y"]
-                npc["velocity_x"] = 0
-                npc["velocity_y"] = 0
 
             update_npc_physics(npc, steps=int(AI_INTERVAL / TIMESTEP))
 
