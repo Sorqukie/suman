@@ -474,12 +474,14 @@ def run_ai_loop(level_name):
                 # Get player entity from session's entities dict
                 player_ent = session.entities.get(session.clientEntID)
                 if player_ent:
+                    px = player_ent.get("pos_x", player_ent.get("x", 0))
+                    py = player_ent.get("pos_y", player_ent.get("y", 0))
                     players.append({
                         "id": session.clientEntID,
-                        "x": player_ent.get("x", player_ent.get("pos_x", 0)),
-                        "y": player_ent.get("y", player_ent.get("pos_y", 0)),
-                        "pos_x": player_ent.get("x", player_ent.get("pos_x", 0)),
-                        "pos_y": player_ent.get("y", player_ent.get("pos_y", 0)),
+                        "x": px,
+                        "y": py,
+                        "pos_x": px,
+                        "pos_y": py,
                         "dead": player_ent.get("dead", False),
                         "hp": player_ent.get("hp", 100),
                         "session": session
@@ -562,7 +564,7 @@ def run_ai_loop(level_name):
                 target = next(
                     (
                         p for p in players
-                        if p.get("id") == aggro_target_id and not p.get("dead", False) and p.get("hp", 1) > 0
+                        if p.get("id") == aggro_target_id and not p.get("dead", False)
                     ),
                     None,
                 )
@@ -581,7 +583,9 @@ def run_ai_loop(level_name):
             # Acquire a new target only when a player is actually nearby.
             if not closest:
                 for p in players:
-                    if p.get("dead", False) or p.get("hp", 1) <= 0:
+                    # Do not gate aggro by hp because player-death state is not always
+                    # synchronized as a strict hp<=0 transition in this server flow.
+                    if p.get("dead", False):
                         continue
                     dx = p.get("pos_x", p.get("x", 0)) - npc["pos_x"]
                     dy = p.get("pos_y", p.get("y", 0)) - npc["pos_y"]
@@ -621,27 +625,11 @@ def run_ai_loop(level_name):
 
                 # Bosses can attack from skill range only if the skill is ready.
                 in_attack_window = in_basic_attack_range or (in_skill_attack_range and skill_ready)
+                in_aggro_attack_window = closest_dist <= aggro_radius
+                can_attack = in_attack_window or in_aggro_attack_window
 
-                # In attack range - stop and attack
-                if in_attack_window:
-                    npc["pos_y"] = closest.get("pos_y", closest.get("y", npc["pos_y"]))
-                    npc["y"] = npc["pos_y"]
-                    npc["b_running"] = False
-                    npc["b_jumping"] = False
-                    npc["b_dropping"] = False
-                    npc["b_backpedal"] = False
-                    npc["velocity_x"] = 0
-                    npc["velocity_y"] = 0
-                    npc["b_left"] = closest["pos_x"] < npc["pos_x"] if "pos_x" in closest else closest.get("x", 0) < npc["pos_x"]
-                    npc["brain_state"] = "attacking"
-                    log_ai_state(
-                        npc,
-                        "attacking",
-                        f"dist={closest_dist:.1f}, dy={abs_dy:.1f}, basic={in_basic_attack_range}, "
-                        f"skill={in_skill_attack_range}, skill_ready={skill_ready}, cd={ATTACK_COOLDOWN:.2f}s",
-                    )
-                    
-                    # Per-monster cooldown (1 second gap) to avoid burst/stall behavior
+                # Per-monster cooldown (1 second gap) to avoid burst/stall behavior.
+                if can_attack:
                     next_attack_at = float(npc.get("next_attack_at", 0.0))
                     if next_attack_at - current_mono > 10.0:
                         next_attack_at = 0.0
@@ -677,7 +665,7 @@ def run_ai_loop(level_name):
                         print(
                             f"[AI] {npc_name} attack_kind={attack_kind} power={power_label} "
                             f"dist={closest_dist:.1f}, dx={abs_dx:.1f}, dy={abs_dy:.1f}, "
-                            f"skill_cd_left={skill_cooldown_left:.2f}s | noJumpAttack={has_no_jump}"
+                            f"aggro_attack={in_aggro_attack_window}, skill_cd_left={skill_cooldown_left:.2f}s | noJumpAttack={has_no_jump}"
                         )
                         broadcast_npc_attack(
                             npc,
@@ -688,7 +676,26 @@ def run_ai_loop(level_name):
                             attack_kind=attack_kind,
                             skill_cooldown_left=skill_cooldown_left,
                         )
-                    
+
+                # In attack range - stop and attack
+                if in_attack_window:
+                    npc["pos_y"] = closest.get("pos_y", closest.get("y", npc["pos_y"]))
+                    npc["y"] = npc["pos_y"]
+                    npc["b_running"] = False
+                    npc["b_jumping"] = False
+                    npc["b_dropping"] = False
+                    npc["b_backpedal"] = False
+                    npc["velocity_x"] = 0
+                    npc["velocity_y"] = 0
+                    npc["b_left"] = closest["pos_x"] < npc["pos_x"] if "pos_x" in closest else closest.get("x", 0) < npc["pos_x"]
+                    npc["brain_state"] = "attacking"
+                    log_ai_state(
+                        npc,
+                        "attacking",
+                        f"dist={closest_dist:.1f}, dy={abs_dy:.1f}, basic={in_basic_attack_range}, "
+                        f"skill={in_skill_attack_range}, skill_ready={skill_ready}, cd={ATTACK_COOLDOWN:.2f}s",
+                    )
+
                     broadcast_npc_move(npc, level_name, 0, 0, 0)
                     continue
 
