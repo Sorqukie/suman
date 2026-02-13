@@ -193,11 +193,13 @@ def handle_pickup_lootdrop(session, data):
         save_needed = False
 
         if "gold" in loot:
-            amount = loot["gold"]
-            char["gold"] += amount
-            send_gold_reward(session, amount)
+            amount = int(loot.get("gold", 0))
+            current_gold = int(char.get("gold", 0))
+            char["gold"] = current_gold + amount
+            # Use visible pickup mode to ensure the client applies the increment immediately.
+            send_gold_reward(session, amount, suppress=False)
             save_needed = True
-            print(f"[Loot] {char['name']} picked up {amount} Gold.")
+            print(f"[Loot] {char['name']} picked up {amount} Gold. Total now {char['gold']}.")
 
         if "health" in loot:
             hp_gain = loot["health"]
@@ -276,6 +278,14 @@ def handle_pickup_lootdrop(session, data):
             print(f"[Loot] {char['name']} picked up Material {mat_id}.")
 
         if save_needed:
+            active_name = char.get("name")
+            if active_name:
+                for c in session.char_list:
+                    if c.get("name") == active_name:
+                        c.update(char)
+                        break
+            # Keep session copy in sync for any downstream logic using current_char_dict.
+            session.current_char_dict = char
             save_characters(session.user_id, session.char_list)
     else:
         # print(f"Unknown loot pick up {loot_id}")

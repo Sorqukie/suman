@@ -57,13 +57,14 @@ def get_npc_props(level, entity_id):
     return None
 
 def send_quest_progress(session, percent):
-    """Send dungeon quest progress update (0xC8) to client.
+    """Send dungeon quest progress update (0xB7) to client.
     percent: 0-100 integer representing kill progress.
     """
     bb = BitBuffer()
     bb.write_method_4(int(percent))
     payload = bb.to_bytes()
-    pkt = struct.pack(">HH", 0xC8, len(payload)) + payload
+    # 0xB7 matches PKTTYPE_QUEST_PROGRESS_UPDATE in PKTTYPES.py.
+    pkt = struct.pack(">HH", 0xB7, len(payload)) + payload
     session.conn.sendall(pkt)
 
 def record_dungeon_kill(level, entity_id):
