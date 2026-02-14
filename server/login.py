@@ -20,8 +20,20 @@ from socials import get_group_for_session, online_group_members, update_session_
 
 # Keep empty in production so dungeon NPCs are server-spawned and obey
 # server-side movement/combat flags (including no-jump attack behavior).
-CLIENT_SPAWN_NPC_LEVELS = set()
-CLIENT_SPAWN_FALLBACK_SEC = 2.5
+CLIENT_SPAWN_NPC_LEVELS = {
+    "CraftTown",
+    "NewbieRoad", "NewbieRoadHard",
+    "SwampRoadNorth", "SwampRoadNorthHard",
+    "SwampRoadConnection", "SwampRoadConnectionHard",
+    "BridgeTown", "BridgeTownHard",
+    "CemeteryHill", "CemeteryHillHard",
+    "OldMineMountain", "OldMineMountainHard",
+    "EmeraldGlades", "EmeraldGladesHard",
+    "Castle", "CastleHard",
+    "ShazariDesert", "ShazariDesertHard",
+    "JadeCity", "JadeCityHard"
+}
+CLIENT_SPAWN_FALLBACK_SEC = 5.0
 
 def should_client_spawn_npcs(level_name: str, is_dev_client: bool) -> bool:
     if is_dev_client:
@@ -433,6 +445,10 @@ def handle_gameserver_login(session, data):
     #print(f"[{session.addr}] Welcome: {char['name']} (token {token})")
 
     use_client_spawn_npcs = should_client_spawn_npcs(session.current_level, is_dev_client)
+    print(f"[DEBUG] Level='{session.current_level}', Dev={is_dev_client} -> UseClientSpawn={use_client_spawn_npcs}")
+    if not use_client_spawn_npcs and session.current_level == "OldMineMountain":
+         print(f"[DEBUG] '{session.current_level}' NOT found in {CLIENT_SPAWN_NPC_LEVELS}")
+
     session.client_spawn_confirmed = False
 
     if AI_ENABLED and not use_client_spawn_npcs:

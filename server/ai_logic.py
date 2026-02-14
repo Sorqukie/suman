@@ -38,14 +38,18 @@ _monster_power_ids = None
 _monster_power_catalog = None
 
 PROXY_POWER_ID_MAP = {
-    "EyeBolt": 57,
-    "EyeBoltBig": 57,
-    "EyeBoltHard": 57,
-    "EyeBoltBigger": 57,
+    "EyeBolt": 1785,
+    "EyeBoltBig": 1786,
+    "EyeBoltHard": 1789,
+    "EyeBoltBigger": 1787,
     "Fireball": 10,
     "FireballBig": 10,
     "PsychicOrb": 54,
     "AcidSpit": 15,
+    "DevourerFireball": 1776,
+    "DevourerFireballHard": 1780,
+    "DevourerSuperSpit": 1784,
+    "BatBolt": 1788,
 }
 
 OFFENSIVE_TARGET_METHODS = {
@@ -400,28 +404,33 @@ def broadcast_npc_attack(
     cast_payload = bb_cast.to_bytes()
     cast_pkt = struct.pack(">HH", 0x09, len(cast_payload)) + cast_payload
     
-    # Build power hit packet (0x0A)
-    bb_hit = BitBuffer(debug=False)
-    bb_hit.write_method_4(target_id)
-    bb_hit.write_method_4(npc_id)
-    bb_hit.write_method_24(damage)
-    bb_hit.write_method_4(power_id)
+    # Build power hit packet (0x0A) — only used for non-projectile (melee) attacks.
+    # For projectile powers, the client expects the hit after projectile impact,
+    # so we skip 0x0A and rely on the 0x3A authoritative HP update instead.
+    hit_pkt = None
+    if not has_projectile:
+        bb_hit = BitBuffer(debug=False)
+        bb_hit.write_method_4(target_id)
+        bb_hit.write_method_4(npc_id)
+        bb_hit.write_method_24(damage)
+        bb_hit.write_method_4(power_id)
+        
+        bb_hit.write_method_15(False)   # has_animation_override
+        bb_hit.write_method_15(False)   # has_effect_override
+        bb_hit.write_method_15(False)   # is_critical
+        
+        hit_payload = bb_hit.to_bytes()
+        hit_pkt = struct.pack(">HH", 0x0A, len(hit_payload)) + hit_payload
     
-    bb_hit.write_method_15(False)   # has_animation_override
-    bb_hit.write_method_15(False)   # has_effect_override
-    bb_hit.write_method_15(False)   # is_critical
-    
-    hit_payload = bb_hit.to_bytes()
-    hit_pkt = struct.pack(">HH", 0x0A, len(hit_payload)) + hit_payload
-    
-    print(f"[AI Attack] Sending cast packet (0x09, {len(cast_payload)} bytes) and hit packet (0x0A, {len(hit_payload)} bytes)")
+    pkt_desc = "cast+hit" if hit_pkt else "cast only (projectile, damage via 0x3A)"
+    print(f"[AI Attack] Sending {pkt_desc} for power:{power_name}({power_id}), projectile:{has_projectile}")
     
     # Send to all clients
     for s in recipients:
         try:
             s.conn.sendall(cast_pkt)
-            s.conn.sendall(hit_pkt)
-            print(f"[AI Attack] Sent to {s.addr}")
+            if hit_pkt:
+                s.conn.sendall(hit_pkt)
         except Exception as e:
             print(f"[AI Attack] Error sending to {s.addr}: {e}")
             

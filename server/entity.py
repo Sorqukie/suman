@@ -408,6 +408,8 @@ def handle_entity_full_update(session, data):
     br = BitReader(data[4:])
 
     entity_id = br.read_method_9()
+    if session.current_level == "BridgeTown":
+        print(f"[{session.addr}] [PKT08] Entity update from client, ID={entity_id} (len={len(data)})")
     pos_x = br.read_method_24()
     pos_y = br.read_method_24()
     velocity_x = br.read_method_24()

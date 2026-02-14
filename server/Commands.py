@@ -206,30 +206,32 @@ def handle_pickup_lootdrop(session, data):
             # Update entity HP
             ent = session.entities.get(session.clientEntID)
             
-            # Use session-based max_hp if available
-            # If not yet synced (authoritative_max_hp is None), we skip clamping to avoid false "Full" reports
+            # Determine max HP: prefer session-based authoritative, fallback to entity data or 100
             max_hp = getattr(session, "authoritative_max_hp", None)
             
             if ent:
                 current_hp = ent.get("hp", 100)
                 
-                # Check if already at max HP (only if we have authoritative max_hp)
-                if max_hp is not None:
-                    ent["max_hp"] = max_hp # Keep entity in sync
-                    if current_hp >= max_hp:
-                        print(f"[Loot] {char['name']} picked up health globe but HP is full (HP: {current_hp}/{max_hp}).")
-                        return # Don't consume or heal if full
-                else:
-                    # If we don't have max_hp yet, assume not full (or use a huge fallback)
-                    print(f"[Loot] {char['name']} picked up health globe (MaxHP sync pending).")
+                # If authoritative_max_hp not yet synced, use entity's stored max_hp
+                if max_hp is None:
+                    max_hp = ent.get("max_hp", 100)
+                    print(f"[Loot] {char['name']} picked up health globe (using entity max_hp={max_hp}).")
+                
+                ent["max_hp"] = max_hp  # Keep entity in sync
+                
+                # Check if already at max HP
+                if current_hp >= max_hp:
+                    print(f"[Loot] {char['name']} picked up health globe but HP is full (HP: {current_hp}/{max_hp}).")
+                    return # Don't consume or heal if full
 
-                new_hp = (min(max_hp, current_hp + hp_gain)) if max_hp else (current_hp + hp_gain)
+                # Always clamp to max HP
+                new_hp = min(max_hp, current_hp + hp_gain)
                 actual_gain = new_hp - current_hp
                 ent["hp"] = new_hp
                 
                 # Send HP update to client
                 send_hp_update(session, session.clientEntID, actual_gain)
-                print(f"[Loot] {char['name']} healed +{actual_gain} HP (Final: {new_hp}/{max_hp if max_hp else '?'}).")
+                print(f"[Loot] {char['name']} healed +{actual_gain} HP (Final: {new_hp}/{max_hp}).")
             else:
                  # Fallback for just updating session text if entity is missing temporarily
                  print(f"[Loot] {char['name']} picked up health globe but entity is missing. HP Sync required.")
@@ -318,7 +320,7 @@ def handle_talk_to_npc(session, data):
 
     npc = session.entities.get(npc_id)
     if not npc:
-        print(f"[{session.addr}] [PKT0x7A] Unknown NPC ID {npc_id}")
+        print(f"[{session.addr}] [PKT0x7A] Unknown NPC ID {npc_id}. Available: {list(session.entities.keys())}")
         return
 
     # NPC internal type name:
@@ -1174,13 +1176,30 @@ def handle_grant_reward(session, data):
         char = session.current_char_dict
         p_level = char.get("level", 1) if char else 1
         
-        # Scale rewards per level
-        # XP: ~100-200 per kill at low levels? matches `calculate_npc_exp` rough curve
-        # Gold: ~10-50?
         from game_data import calculate_npc_gold, calculate_npc_exp, calculate_drop_data, get_ent_type
+        from game_data import get_random_material_for_realm, get_gear_id_for_entity
         import random
         
-        # 1. Attempt Precise Calculation
+        # Determine dungeon level from LEVEL_CONFIG for gold scaling
+        from level_config import LEVEL_CONFIG
+        dungeon_cfg = LEVEL_CONFIG.get(session.current_level)
+        dungeon_level = dungeon_cfg[1] if dungeon_cfg else p_level  # [1] = map_id = enemy level
+        
+        # Dungeon-to-Realm mapping for material drops when entity name is unknown
+        DUNGEON_REALM_MAP = {
+            "GoblinRiverDungeon": "Goblin", "GoblinRiverDungeonHard": "Goblin",
+            "DreamDragonDungeon": "Ghost", "DreamDragonDungeonHard": "Ghost",
+            "GoblinMineDungeon": "Goblin", "GoblinMineDungeonHard": "Goblin",
+            "SwampCaveDungeon": "Devourer", "SwampCaveDungeonHard": "Devourer",
+            "SpiderNestDungeon": "Spider", "SpiderNestDungeonHard": "Spider",
+            "WyrmCaveDungeon": "Wyrm", "WyrmCaveDungeonHard": "Wyrm",
+            "WolfDenDungeon": "Wolf", "WolfDenDungeonHard": "Wolf",
+            "SkeletonCryptDungeon": "Skeleton", "SkeletonCryptDungeonHard": "Skeleton",
+            "LizardTempleDungeon": "Lizard", "LizardTempleDungeonHard": "Lizard",
+            "MummyTombDungeon": "Mummy", "MummyTombDungeonHard": "Mummy",
+        }
+        
+        # 1. Attempt Precise Calculation using entity data
         precise_gold = 0
         precise_xp = 0
         ent_data_found = False
@@ -1190,8 +1209,12 @@ def handle_grant_reward(session, data):
              ent_name_lookup = session.entities[source_id].get("name")
              
         if ent_name_lookup:
-             precise_gold = calculate_npc_gold(ent_name_lookup, p_level)
-             precise_xp = calculate_npc_exp(ent_name_lookup, p_level)
+             # Use entity's own level from EntType if available, otherwise dungeon level
+             ety = get_ent_type(ent_name_lookup) or {}
+             ent_level = int(ety.get("Level", dungeon_level))
+             
+             precise_gold = calculate_npc_gold(ent_name_lookup, ent_level)
+             precise_xp = calculate_npc_exp(ent_name_lookup, ent_level)
              if precise_gold > 0 or precise_xp > 0:
                  ent_data_found = True
                  if exp <= 1:
@@ -1199,50 +1222,53 @@ def handle_grant_reward(session, data):
                  gold = precise_gold
                  
                  # Recalculate Item Drops based on real data
-                 drop_gear, gear_tier_val = calculate_drop_data(ent_name_lookup, p_level)
+                 drop_gear, gear_tier_val = calculate_drop_data(ent_name_lookup, ent_level)
                  if drop_gear:
                      drop_gear = True
                      gear_tier = gear_tier_val
-                     # Look up a specific gear ID for this entity
-                     from game_data import get_gear_id_for_entity
                      specific_gear_id = get_gear_id_for_entity(ent_name_lookup)
                  
                  # Material drop (30% chance, based on entity Realm)
-                 from game_data import get_random_material_for_realm
-                 ent_type_info = get_ent_type(ent_name_lookup) or {}
-                 realm = ent_type_info.get("Realm")
+                 realm = ety.get("Realm")
                  if realm and realm != "PlayerPet" and random.random() < 0.30:
                      mat = get_random_material_for_realm(realm)
                      if mat:
                          material_id = mat
-                 
-                 # Check Health Drop Ratio? 
-                 # We can just leave hp_gain as random or based on EntType if we want.
-                 # EntType has "HealthDropRatio".
-                 # For now, random orb is fine.
         
-        # 2. Fallback if no data found
+        # 2. Fallback if no entity data found (most dungeon kills)
         if not ent_data_found:
-            # Simple linear scaling:
-            calc_xp = 50 + (p_level * 15)
-            calc_gold = 10 + (p_level * 5) + random.randint(0, 20)
+            # Use dungeon_level for gold table lookup, NOT player level
+            from game_data import MONSTER_GOLD_TABLE
+            idx = max(0, min(dungeon_level, len(MONSTER_GOLD_TABLE) - 1))
+            base_gold = MONSTER_GOLD_TABLE[idx]
             
-            # Randomize slightly
+            # Gold: base_gold * 0.4 (minion scalar) * 0.5 + randomization
+            loc10 = 0.4 * base_gold * 0.5
+            calc_gold = int(loc10 + (loc10 * 2 + 1) * random.random())
+            gold = max(1, calc_gold)
+            
+            # XP: keep client XP if it's reasonable, otherwise scale from dungeon level
             if exp <= 1:
+                calc_xp = 50 + (dungeon_level * 15)
                 exp = int(calc_xp * random.uniform(0.8, 1.2))
-            gold = int(calc_gold * random.uniform(0.8, 1.2))
             
-            # Chance for gear/materials
-            # 10% chance for gear, 30% for materials
+            # 10% chance for gear
             if random.random() < 0.10:
                  drop_gear = True
-                 gear_tier = 1 # Common/Uncommon
+                 gear_tier = 1
+            
+            # 30% chance for materials based on dungeon realm
+            dungeon_realm = DUNGEON_REALM_MAP.get(session.current_level)
+            if dungeon_realm and random.random() < 0.30:
+                mat = get_random_material_for_realm(dungeon_realm)
+                if mat:
+                    material_id = mat
         
-        # Logic for HP orb (Always random chance for now)
+        # Logic for HP orb (20% chance)
         if random.random() < 0.20:
              hp_gain = int(getattr(session, "authoritative_max_hp", 100) * 0.15)
              
-        print(f"[Loot Override] {receiver_id} killed {ent_name_lookup or 'Unknown'}. Loot: XP={exp}, Gold={gold}, Item={drop_gear}")
+        print(f"[Loot Override] {receiver_id} killed {ent_name_lookup or 'Unknown'} (dungeon_lvl={dungeon_level}). Loot: XP={exp}, Gold={gold}, Item={drop_gear}, Material={material_id}")
         
     
     if is_flying:
