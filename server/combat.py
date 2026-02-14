@@ -167,6 +167,24 @@ def handle_entity_destroy(session, data):
         ):
             other.conn.sendall(data)
 
+    # Tutorial Dungeon: Chains Destruction Trigger
+    if session.current_level == "TutorialDungeon":
+        # Chains02 (ID: 3268190) - First Room
+        if entity_id == 3268190:
+             print(f"[{session.addr}] [Tutorial] Chains02 (Start) destroyed. Script should start.")
+             
+        # Chains03 (ID: 4054622) - Boss Room
+        elif entity_id == 4054622: 
+            print(f"[{session.addr}] [Tutorial] Chains03 (End) destroyed. Triggering Anna Cinematic...")
+            # Trigger cinematic on NPC Anna (ID: 3858014)
+            from globals import build_start_skit_packet
+            pkt = build_start_skit_packet(3858014, dialogue_id=2, mission_id=101)
+            session.conn.sendall(pkt)
+            
+            # Backup: Trigger on Parrot (ID: 3333726)
+            pkt2 = build_start_skit_packet(3333726, dialogue_id=2, mission_id=101)
+            session.conn.sendall(pkt2)
+
 def handle_buff_tick_dot(session, data):
     br = BitReader(data[4:])
     target_id = br.read_method_9()
@@ -522,6 +540,13 @@ def handle_power_hit(session, data):
                 reward_nonce=death_count,
             )
             print(f"[Combat] Lethal on {ent_name} ({rank}, Realm={realm}). Dropping {gold_amount} Gold, {hp_gain} HP, XP={xp_amount}, Material={material_id}.")
+
+            # Tutorial Dungeon Special Logic: Destroy Chains immediately on death
+            if session.current_level == "TutorialDungeon" and target_entity_id in [3268190, 4054622]:
+                print(f"[Combat] Tutorial Chains {target_entity_id} destroyed! Forcing server-side removal.")
+                # Force instant destruction so client sees them vanish/defeated
+                # This triggers handle_entity_destroy -> triggers StartSkit (for Chains03)
+                handle_entity_destroy_server(session, target_entity_id, GS.all_sessions)
 
     # If the target is a player, send an authoritative HP update (0x3A).
     # Some client flows ignore HP loss in the raw 0x0A hit packet for self.

@@ -320,6 +320,12 @@ def handle_talk_to_npc(session, data):
 
     npc = session.entities.get(npc_id)
     if not npc:
+        # Fallback for client-spawned levels (NewbieRoad, etc.)
+        # where NPCs exist in static data but not in session.entities
+        from globals import get_npc_props
+        npc = get_npc_props(session.current_level, npc_id)
+
+    if not npc:
         print(f"[{session.addr}] [PKT0x7A] Unknown NPC ID {npc_id}. Available: {list(session.entities.keys())}")
         return
 
