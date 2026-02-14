@@ -1154,16 +1154,97 @@ def handle_grant_reward(session, data):
     elif session.current_level in GS.level_npcs and source_id in GS.level_npcs[session.current_level]:
         source_ent = GS.level_npcs[session.current_level][source_id]
         
+    ent_name = None
     if source_ent:
         ent_name = source_ent.get("name")
-        ent_type_data = get_ent_type(ent_name) if ent_name else {}
-        # Fix: ensure ent_type_data is not None (get_ent_type can return None)
-        if ent_type_data is None:
-            ent_type_data = {}
-            
+        ent_type_data = get_ent_type(ent_name) or {}
         if ent_type_data.get("Flying") == "True":
             is_flying = True
+    else:
+        ent_type_data = {}
 
+    # Track calculated material/gear for drops
+    material_id = 0
+    specific_gear_id = None
+    gear_tier = 0
+
+    # OVERRIDE: If client reports zero gold, calculate proper rewards server-side.
+    # The client often sends real XP but Gold=0 and Item=False for dungeon enemies.
+    if gold == 0:
+        char = session.current_char_dict
+        p_level = char.get("level", 1) if char else 1
+        
+        # Scale rewards per level
+        # XP: ~100-200 per kill at low levels? matches `calculate_npc_exp` rough curve
+        # Gold: ~10-50?
+        from game_data import calculate_npc_gold, calculate_npc_exp, calculate_drop_data, get_ent_type
+        import random
+        
+        # 1. Attempt Precise Calculation
+        precise_gold = 0
+        precise_xp = 0
+        ent_data_found = False
+        
+        ent_name_lookup = ent_name # from earlier scope
+        if not ent_name_lookup and source_id in session.entities:
+             ent_name_lookup = session.entities[source_id].get("name")
+             
+        if ent_name_lookup:
+             precise_gold = calculate_npc_gold(ent_name_lookup, p_level)
+             precise_xp = calculate_npc_exp(ent_name_lookup, p_level)
+             if precise_gold > 0 or precise_xp > 0:
+                 ent_data_found = True
+                 if exp <= 1:
+                     exp = precise_xp
+                 gold = precise_gold
+                 
+                 # Recalculate Item Drops based on real data
+                 drop_gear, gear_tier_val = calculate_drop_data(ent_name_lookup, p_level)
+                 if drop_gear:
+                     drop_gear = True
+                     gear_tier = gear_tier_val
+                     # Look up a specific gear ID for this entity
+                     from game_data import get_gear_id_for_entity
+                     specific_gear_id = get_gear_id_for_entity(ent_name_lookup)
+                 
+                 # Material drop (30% chance, based on entity Realm)
+                 from game_data import get_random_material_for_realm
+                 ent_type_info = get_ent_type(ent_name_lookup) or {}
+                 realm = ent_type_info.get("Realm")
+                 if realm and realm != "PlayerPet" and random.random() < 0.30:
+                     mat = get_random_material_for_realm(realm)
+                     if mat:
+                         material_id = mat
+                 
+                 # Check Health Drop Ratio? 
+                 # We can just leave hp_gain as random or based on EntType if we want.
+                 # EntType has "HealthDropRatio".
+                 # For now, random orb is fine.
+        
+        # 2. Fallback if no data found
+        if not ent_data_found:
+            # Simple linear scaling:
+            calc_xp = 50 + (p_level * 15)
+            calc_gold = 10 + (p_level * 5) + random.randint(0, 20)
+            
+            # Randomize slightly
+            if exp <= 1:
+                exp = int(calc_xp * random.uniform(0.8, 1.2))
+            gold = int(calc_gold * random.uniform(0.8, 1.2))
+            
+            # Chance for gear/materials
+            # 10% chance for gear, 30% for materials
+            if random.random() < 0.10:
+                 drop_gear = True
+                 gear_tier = 1 # Common/Uncommon
+        
+        # Logic for HP orb (Always random chance for now)
+        if random.random() < 0.20:
+             hp_gain = int(getattr(session, "authoritative_max_hp", 100) * 0.15)
+             
+        print(f"[Loot Override] {receiver_id} killed {ent_name_lookup or 'Unknown'}. Loot: XP={exp}, Gold={gold}, Item={drop_gear}")
+        
+    
     if is_flying:
         # Use player's X and Y coordinate (Gravity Fallback)
         player_ent = session.entities.get(session.clientEntID)
@@ -1175,15 +1256,39 @@ def handle_grant_reward(session, data):
                 offset = random.choice([-1, 1]) * random.randint(30, 60)
                 world_x = int(player_ent["pos_x"]) + offset
     else:
-        # Ground Mob: Trust the coordinates reported by client (which likely match the mob's death location)
-        # OR force use of source_ent coordinates if available to be safe
+        # Ground Mob: Trust the coordinates reported by client (matched to mob death)
         if source_ent and "x" in source_ent and "y" in source_ent:
              world_x = int(source_ent.get("pos_x", source_ent["x"]))
              world_y = int(source_ent.get("pos_y", source_ent["y"]))
 
-    # print(f"[DEBUG_LOOT] Mob={source_id} Name={ent_name} Flying={is_flying} FinalX={world_x} FinalY={world_y}")
+    # ---------------------------------------------------------
+    # APPLY XP REWARD (Critical for client-side mobs)
+    # ---------------------------------------------------------
+    if exp > 0:
+        # 1. Send XP Packet to Client
+        from globals import send_xp_reward
+        send_xp_reward(session, exp)
+        
+        # 2. Update Character Data
+        if session.current_char_dict:
+             char = session.current_char_dict
+             current_keys = char.get("xp", 0) + exp
+             char["xp"] = current_keys
+             
+             # Check Level Up
+             from game_data import get_player_level_from_xp
+             old_level = char.get("level", 1)
+             new_level = get_player_level_from_xp(current_keys)
+             if new_level > old_level:
+                 char["level"] = new_level
+                 print(f"[LevelUp] {char.get('name')} {old_level}->{new_level}")
+             
+             save_characters(session.user_id, session.char_list)
 
-    process_drop_reward(session, world_x, world_y, gold, hp_gain, drop_gear, target_id=source_id)
+    # NOTE: Do NOT pass target_id here. handle_grant_reward already added source_id
+    # to processed_reward_sources (line ~1133). If we pass target_id, process_drop_reward
+    # will find the same key in the set and return without spawning any loot.
+    process_drop_reward(session, world_x, world_y, gold, hp_gain, drop_gear, material_id=material_id, gear_tier=gear_tier, specific_gear_id=specific_gear_id)
     
     print(f"Granted Reward Request for {source_id}: XP={exp}, Gold={gold}, Item={drop_gear}")
 
@@ -1299,7 +1404,7 @@ def build_lootdrop(
     if gear_id > 0:
         bb.write_method_15(True)
         bb.write_method_6(gear_id, GearType.GEARTYPE_BITSTOSEND)
-        bb.write_method_6(gear_tier, GearType.GEARTYPE_BITSTOSEND)
+        bb.write_method_6(gear_tier, GearType.const_176)
         body = bb.to_bytes()
         return struct.pack(">HH", 0x32, len(body)) + body
     else:

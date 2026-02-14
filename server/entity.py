@@ -101,14 +101,9 @@ def load_npc_data_for_level(level_name: str) -> list:
         with open(json_path, 'r') as file:
             data = json.load(file)
 
-        # Filter out hostile enemies (team 2) for tutorial levels only
-        # Other dungeons use server-side AI (enabled in ai_logic.py)
-        CLIENT_AI_LEVELS = (
-            "TutorialDungeon", 
-            "TutorialBoat",
-        )
-        if level_name in CLIENT_AI_LEVELS:
-            data = [npc for npc in data if npc.get("team") != 2]
+        # Filter out hostile enemies (team 2) globally.
+        # This removes all server-spawned enemies, forcing the client to use its own cue spawns.
+        data = [npc for npc in data if npc.get("team") != 2]
 
         return data
     except (FileNotFoundError, json.JSONDecodeError) as e:
@@ -471,11 +466,25 @@ def handle_entity_full_update(session, data):
     is_new_entity = entity_id not in session.entities
 
     # Update server-side map
-    session.entities[entity_id] = props
-    if not is_player and not getattr(session, "client_spawn_confirmed", False):
-        session.client_spawn_confirmed = True
+    ent_name = props.get("name", f"Entity_{entity_id}")
+    
+    if not is_player:
         print(f"[{session.addr}] [PKT08] Client-spawn NPC detected in {session.current_level}: {ent_name} ({entity_id})")
+        
+        # Check if Boss to trigger UI
+        from game_data import get_ent_type
+        from globals import send_room_boss_info
+        
+        ety = get_ent_type(ent_name)
+        if ety:
+            rank = ety.get("EntRank")
+            # Trigger for Bosses (and maybe MiniBosses if desired, but user said Boss level)
+            if rank == "Boss":
+                # Send EntName (Internal ID) so client can find the asset/head icon.
+                # Sending DisplayName ("The Great Pumpkin") likely fails asset lookup -> 0x0 Bitmap -> Crash #2015
+                send_room_boss_info(session, entity_id, ent_name)
 
+    session.entities[entity_id] = props
     level = session.current_level
     level_map = GS.level_entities.setdefault(level, {})
 

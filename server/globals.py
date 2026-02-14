@@ -656,5 +656,35 @@ def send_admin_chat(msg, targets=None):
         targets = [targets]
 
     # Send to all selected sessions
+    # Send to all selected sessions
     for sess in targets:
             sess.conn.sendall(pkt)
+
+def send_room_boss_info(session, boss_id, boss_name):
+    """
+    Sends Packet 0xAC (PKTTYPE_ROOM_BOSS_INFO) to trigger Boss UI (Health Bar).
+    Structure: [room_id:4][boss1_id:4][boss1_name:str][boss2_id:4][boss2_name:str]
+    """
+    bb = BitBuffer()
+    # Room ID: usually 0 or matched to current room index. 
+    # If unknown, 0 might work for single-room dungeons or current active view.
+    bb.write_method_4(0) 
+    
+    bb.write_method_4(boss_id)
+    bb.write_method_26(boss_name)
+    
+    # Boss 2 (Optional/None)
+    bb.write_method_4(0)
+    bb.write_method_26("")
+    
+    body = bb.to_bytes()
+    pkt = struct.pack(">HH", 0xAC, len(body)) + body
+    
+    # Broadcast to all players in the level
+    level = session.current_level
+    for other in all_sessions:
+        if other.player_spawned and other.current_level == level:
+             other.conn.sendall(pkt)
+    
+    print(f"[BOSS UI] Sent 0xAC for {boss_name} ({boss_id}) in {level}")
+

@@ -272,57 +272,80 @@ def handle_power_hit(session, data):
         target = get_npc_props(level, target_entity_id)
 
     if not target:
-        return
-
-    ent_name = target.get("name")
-    ent_type_for_behavior = get_ent_type(ent_name) if ent_name else None
-    behavior_name = ent_type_for_behavior.get("Behavior", "") if ent_type_for_behavior else ""
-    is_treasure_chest = behavior_name == "TreasureChest" or (ent_name or "").startswith("TreasureChest")
-    # Initialize HP if missing (Authoritative fallback)
-    if "hp" not in target:
-        # Special initialization for player from session metadata
-        if target_entity_id == session.clientEntID and hasattr(session, "authoritative_max_hp"):
-            max_hp = session.authoritative_max_hp
-            target["hp"] = max_hp
-            target["max_hp"] = max_hp
-            target["level"] = session.current_char_dict.get("level", 1)
-            target["rewards_granted"] = False
-        else:
-            ent_type_data = get_ent_type(ent_name) if ent_name else None
-            if ent_type_data is None:
-                ent_type_data = {}
-            npc_level = int(ent_type_data.get("Level", "1"))
-            
-            max_hp = calculate_npc_hp(ent_name, npc_level)
-            # Treasure chests in data can resolve to 0 HP (Level 0 + tiny HitPoints scalar),
-            # but they should still break on hit and always drop gold.
-            if is_treasure_chest and max_hp <= 0:
-                max_hp = 1
-            target["hp"] = max_hp
-            target["max_hp"] = max_hp
-            target["level"] = npc_level
-            target["rewards_granted"] = False
+        # Client-side entity (not tracked by server).
+        # We MUST NOT return early, or the client won't receive the echo packet 
+        # (which it might need for confirming the hit/projectile).
+        # We just skip server-side HP tracking and loot logic for this entity.
+        # print(f"[Combat] Target {target_entity_id} unknown - treating as client-side entity (broadcasting only).")
+        pass
     
-    current_hp = target["hp"]
-    # NPC can be alive again while an old rewards flag is still set (respawned without full reset).
-    if current_hp > 0 and target.get("rewards_granted", False):
-        target["rewards_granted"] = False
-    # If a chest was spawned/loaded with 0 HP, treat the first incoming hit as lethal.
-    if is_treasure_chest and current_hp <= 0 and not target.get("rewards_granted", False):
-        current_hp = 1
-    new_hp = current_hp - damage_value
-    target["hp"] = new_hp
+    if target:
+        ent_name = target.get("name")
+        ent_type_for_behavior = get_ent_type(ent_name) if ent_name else None
+        behavior_name = ent_type_for_behavior.get("Behavior", "") if ent_type_for_behavior else ""
+        is_treasure_chest = behavior_name == "TreasureChest" or (ent_name or "").startswith("TreasureChest")
+        # Initialize HP if missing (Authoritative fallback)
+        if "hp" not in target:
+            # Special initialization for player from session metadata
+            if target_entity_id == session.clientEntID and hasattr(session, "authoritative_max_hp"):
+                max_hp = session.authoritative_max_hp
+                target["hp"] = max_hp
+                target["max_hp"] = max_hp
+                target["level"] = session.current_char_dict.get("level", 1)
+                target["rewards_granted"] = False
+            else:
+                ent_type_data = get_ent_type(ent_name) if ent_name else None
+                if ent_type_data is None:
+                    ent_type_data = {}
+                npc_level = int(ent_type_data.get("Level", "1"))
+                
+                max_hp = calculate_npc_hp(ent_name, npc_level)
+                # Treasure chests in data can resolve to 0 HP (Level 0 + tiny HitPoints scalar),
+                # but they should still break on hit and always drop gold.
+                if is_treasure_chest and max_hp <= 0:
+                    max_hp = 1
+                target["hp"] = max_hp
+                target["max_hp"] = max_hp
+                target["level"] = npc_level
+                target["rewards_granted"] = False
+        
+        current_hp = target["hp"]
+        # NPC can be alive again while an old rewards flag is still set (respawned without full reset).
+        if current_hp > 0 and target.get("rewards_granted", False):
+            target["rewards_granted"] = False
+        # If a chest was spawned/loaded with 0 HP, treat the first incoming hit as lethal.
+        if is_treasure_chest and current_hp <= 0 and not target.get("rewards_granted", False):
+            current_hp = 1
+        new_hp = current_hp - damage_value
+        target["hp"] = new_hp
+    else:
+        # Unknown target (Client-side mob), skip server HP logic
+        current_hp = 100
+        new_hp = 100 - damage_value
+        ent_name = "Unknown"
 
         # print(f"[Combat] Entity {target_entity_id} HP: {current_hp} -> {new_hp}")
 
+    ent_name = target.get("name") if target else "Unknown"
     # Trigger reward ONLY on lethal damage and if not already granted
-    if new_hp <= 0 and current_hp > 0 and not target.get("rewards_granted", False):
+    # NOTE: target is None for client-spawned mobs — rewards for those go through
+    # handle_grant_reward in Commands.py, so we skip this block entirely.
+    if target and new_hp <= 0 and current_hp > 0 and not target.get("rewards_granted", False):
         # Verify it's an enemy (not player/pet/neutral)
         team = target.get("team", 0)
+        # print(f"[Combat] Lethal Hit {ent_name} (Team={team})")
         if team == 2 or (not target.get("is_player", False) and team != 1 and team != 3):
             # Ensure the attacker is this player's entity/pet to avoid stray XP awards
             attacker = session.entities.get(source_entity_id)
+            if not attacker:
+                 # It's possible attacker is another player or external source?
+                 # But we usually only process local session packets for local hits?
+                 # Actually handle_power_hit comes from Client A. source_entity_id must be known to Client A.
+                 pass
+            
+            # Allow lenient attacker check for debugging if needed, but standard logic requires it.
             if not attacker or attacker.get("team") not in (0, 1) and not attacker.get("is_player", False):
+                print(f"[Combat] Lethal ignored: Attacker {source_entity_id} invalid/wrong team")
                 return
             target["rewards_granted"] = True
             target["hp"] = 0
@@ -392,7 +415,7 @@ def handle_power_hit(session, data):
                 # --- Pet XP from combat kill ---
                 if char:
                     from pets import get_level_for_xp as get_pet_level_for_xp
-                    active_pet_info = char.get("activePet", {})
+                    active_pet_info = char.get("activePet") or {}
                     pet_type_id = active_pet_info.get("typeID", 0)
                     pet_special_id = active_pet_info.get("special_id", 0)
 
@@ -493,26 +516,7 @@ def handle_power_hit(session, data):
     # If the target is a player, we MUST send an authoritative HP update (0x3A) 
     # because the client often ignores the HP loss in the 0x0A hit packet for itself.
     target_player_session = None
-    if target.get("is_player", False):
-        # Find the session for this player entity
-        if target.get("id") == session.clientEntID:
-            target_player_session = session
-        else:
-            for s in GS.all_sessions:
-                if s.clientEntID == target.get("id"):
-                    target_player_session = s
-                    break
-    
-    if target_player_session:
-         # Send actual HP loss (negative delta)
-         # Note: damage_value is positive, so we send -damage_value
-         send_hp_update(target_player_session, target.get("id"), -damage_value)
-
-
-    # If the target is a player, we MUST send an authoritative HP update (0x3A) 
-    # because the client often ignores the HP loss in the 0x0A hit packet for itself.
-    target_player_session = None
-    if target.get("is_player", False):
+    if target and target.get("is_player", False):
         # Find the session for this player entity
         if target.get("id") == session.clientEntID:
             target_player_session = session
