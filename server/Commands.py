@@ -1,5 +1,6 @@
 import struct
 import random
+import re
 import time
 
 from bitreader import BitReader
@@ -11,6 +12,84 @@ from accounts import save_characters
 from globals import send_gold_reward, send_gear_reward, send_hp_update, send_material_reward, GS, send_npc_dialog, send_consumable_reward, send_charm_reward, send_mount_reward, send_dye_reward, send_new_pet_packet, get_npc_props
 from game_data import get_random_gear_id
 from data.npc_chats import NPC_CHATS
+from data.client_npcs import NPC_INDEX_MAP, GENERIC_NPC_CHATS
+
+# ── SPECIAL STORY NPCs ──
+# These NPCs have unique sequential dialog that should NEVER be replaced with generic NPC chat.
+# They form part of a narrative sequence and must maintain story integrity.
+# Dialog starters match their placement:
+#   - lubu: "Third Place, LuBu."
+#   - clintt: "First Place, Clintt."
+#   - purplered: "First Place, PurpleRed."
+#   - jeromelin: "Fourth Place, JeromeLin."
+STORY_NPCS = ["clintt", "lubu", "purplered", "jeromelin"]
+STORY_NPC_LEVEL_PREFIX = "swamproadnorth"
+
+# ── GLOBAL STORY NPC STATE ──
+# Stores dialog history for Story NPCs per CHARACTER (NOT per level).
+# This ensures the sequence survives zone/level changes.
+# Format: { "char_id": { "npc_key": ["line1", "line2", ...] } }
+# When a player changes zones, their character_id stays the same, so history is preserved.
+GLOBAL_STORY_NPC_HISTORY = {}
+
+# Tracks the next dialogue index per Story NPC per character.
+# Format: { "char_id": { "npc_key": next_index } }
+# Story NPC lines do NOT cycle back to the start.
+GLOBAL_STORY_NPC_PROGRESS = {}
+
+# Stores NPC ID mappings for quick lookup per character.
+# Format: { "char_id": { "npc_key": npc_id } }
+STORY_NPC_ID_REGISTRY = {}
+
+def _ensure_story_npc_state(char_id):
+    """Initialize per-character Story NPC state containers if missing."""
+    if char_id not in GLOBAL_STORY_NPC_HISTORY:
+        GLOBAL_STORY_NPC_HISTORY[char_id] = {}
+    if char_id not in GLOBAL_STORY_NPC_PROGRESS:
+        GLOBAL_STORY_NPC_PROGRESS[char_id] = {}
+    if char_id not in STORY_NPC_ID_REGISTRY:
+        STORY_NPC_ID_REGISTRY[char_id] = {}
+
+def _send_story_npc_dialog(session, npc_id, npc_key, source_tag):
+    """
+    Send the next Story NPC line without depending on clientEntID.
+    Once all lines are consumed, do not repeat.
+    """
+    char_id = session.current_character or "unknown"
+    _ensure_story_npc_state(char_id)
+
+    STORY_NPC_ID_REGISTRY[char_id][npc_key] = npc_id
+
+    all_lines = NPC_CHATS.get(npc_key, ["..."])
+    next_index = GLOBAL_STORY_NPC_PROGRESS[char_id].get(npc_key, 0)
+
+    if next_index >= len(all_lines):
+        print(
+            f"[{session.addr}] [PKT0x7A] STORY NPC ({source_tag}) {npc_key}: "
+            f"dialog exhausted, skipping repeat (Character: {char_id})"
+        )
+        return
+
+    text = all_lines[next_index]
+    GLOBAL_STORY_NPC_PROGRESS[char_id][npc_key] = next_index + 1
+
+    seen = GLOBAL_STORY_NPC_HISTORY[char_id].get(npc_key, [])
+    if text not in seen:
+        seen.append(text)
+    GLOBAL_STORY_NPC_HISTORY[char_id][npc_key] = seen
+
+    if not hasattr(session, "_npc_chat_history"):
+        session._npc_chat_history = {}
+    session._npc_chat_history[npc_key] = list(seen)
+
+    send_npc_dialog(session, npc_id, text)
+    print(
+        f"[{session.addr}] [PKT0x7A] STORY NPC ({source_tag}) {npc_key}: \"{text}\" "
+        f"(Character: {char_id}, Line {next_index + 1}/{len(all_lines)})"
+    )
+
+def _is_story_npc_level(level_name):
+    return (level_name or "").strip().lower().startswith(STORY_NPC_LEVEL_PREFIX)
 
 def handle_dungeon_run_report(session, data):
     br = BitReader(data[4:])
@@ -316,7 +395,37 @@ def handle_power_use(session, data):
 def handle_talk_to_npc(session, data):
 
     br = BitReader(data[4:])
+    
+    # Helper for robust index resolution (STABLE: NOT dependent on clientEntID)
+    def resolve_npc_name_by_index_stable(nid):
+        """
+        Resolve Story NPC name from npc_id using stable index math only.
+        Does NOT use clientEntID.
+        """
+        if not _is_story_npc_level(getattr(session, "current_level", None)):
+            return None, -1
+
+        base_idx = nid >> 16
+
+        # Story statue indices repeat in blocks of 186 across reconnects/transfers.
+        # Normalize with modulo to avoid hardcoding finite shift counts.
+        for delta in (0, -1, 1):
+            idx = (base_idx + delta) % 186
+            name = NPC_INDEX_MAP.get(idx)
+            if name in STORY_NPCS:
+                return name, idx
+        return None, -1
+    
     npc_id = br.read_method_9()
+    
+    # ── STRATEGY 1: Try to identify by STABLE NPC index (clientEntID-independent) ──
+    # For Story NPCs, this should ALWAYS work since their indices are fixed in NPC_INDEX_MAP
+    force_name, _ = resolve_npc_name_by_index_stable(npc_id)
+
+    if force_name and force_name in STORY_NPCS:
+        # Story NPCs are always handled by stable index, never by clientEntID.
+        _send_story_npc_dialog(session, npc_id, force_name, "STABLE")
+        return
 
     npc = session.entities.get(npc_id)
     if not npc:
@@ -325,8 +434,33 @@ def handle_talk_to_npc(session, data):
         from globals import get_npc_props
         npc = get_npc_props(session.current_level, npc_id)
 
+    # Fallback for client-side static NPCs (baked into Flash SWF)
     if not npc:
-        print(f"[{session.addr}] [PKT0x7A] Unknown NPC ID {npc_id}. Available: {list(session.entities.keys())}")
+        if _is_story_npc_level(getattr(session, "current_level", None)):
+            base_idx = npc_id >> 16
+            print(
+                f"[{session.addr}] [PKT0x7A] STORY NPC resolve miss in {session.current_level}: "
+                f"npc_id={npc_id}, base_idx={base_idx}, mod186={base_idx % 186}"
+            )
+
+        # If still not found, send generic bubble chat
+        if not hasattr(session, '_npc_chat_history'):
+            session._npc_chat_history = {}
+        
+        generic_key = "__generic__"
+        seen = session._npc_chat_history.get(generic_key, [])
+        
+        remaining = [line for line in GENERIC_NPC_CHATS if line not in seen]
+        if not remaining:
+            seen = []
+            remaining = list(GENERIC_NPC_CHATS)
+        
+        text = random.choice(remaining)
+        seen.append(text)
+        session._npc_chat_history[generic_key] = seen
+        
+        send_npc_dialog(session, npc_id, text)
+        print(f"[{session.addr}] [PKT0x7A] Generic Bubble Chat for unknown NPC {npc_id}: \"{text}\"")
         return
 
     # NPC internal type name:
@@ -402,10 +536,76 @@ def handle_talk_to_npc(session, data):
 
     # Fallback: Bubble Chat if no mission dialogue is triggered
     if dialogue_id == 0:
-        if npc_type_norm in NPC_CHATS:
-            text = random.choice(NPC_CHATS[npc_type_norm])
+        # Determine lookup key strategies:
+        # 1. Exact match (e.g. "clintt")
+        # 2. Base name match (strip trailing digits, e.g. "nrvillager01" -> "nrvillager")
+        lookup_keys = [npc_type_norm]
+        
+        # Add base name if it has digits at the end
+        if re.search(r'\d+$', npc_type_norm):
+            base_name = re.sub(r'\d+$', '', npc_type_norm)
+            if base_name:
+                lookup_keys.append(base_name)
+        
+        found_key = None
+        for key in lookup_keys:
+            if key in NPC_CHATS:
+                found_key = key
+                break
+        
+        if found_key:
+            # ── SPECIAL STORY NPC HANDLING ──
+            # Story NPCs must ALWAYS use stable, non-cycling dialog.
+            if found_key in STORY_NPCS:
+                _send_story_npc_dialog(session, npc_id, found_key, "FALLBACK")
+                return
+            
+            # ── NORMAL NPC HANDLING ──
+            # Regular NPCs use session-level history with random selection.
+            if not hasattr(session, '_npc_chat_history'):
+                session._npc_chat_history = {}
+            
+            seen = session._npc_chat_history.get(found_key, [])
+            all_lines = NPC_CHATS[found_key]
+            remaining = [line for line in all_lines if line not in seen]
+            
+            if not remaining:
+                # All lines shown — reset and start over
+                seen = []
+                remaining = list(all_lines)
+            
+            # Random: Pick any available line (for normal NPCs)
+            text = random.choice(remaining)
+
+            seen.append(text)
+            session._npc_chat_history[found_key] = seen
+            
             send_npc_dialog(session, npc_id, text)
-            print(f"[{session.addr}] [PKT0x7A] Bubble Chat {ent_type}: \"{text}\"")
+            print(f"[{session.addr}] [PKT0x7A] Bubble Chat {ent_type} (key={found_key}): \"{text}\"")
+            return
+        
+        # Fallback: Truly unknown NPC — send generic bubble chat
+        else:
+            if not hasattr(session, '_npc_chat_history'):
+                session._npc_chat_history = {}
+            
+            generic_key = "__generic__"
+            seen = session._npc_chat_history.get(generic_key, [])
+            
+            # Filter for unseen lines
+            remaining = [line for line in GENERIC_NPC_CHATS if line not in seen]
+            if not remaining:
+                # All lines shown — reset and start over
+                seen = []
+                remaining = list(GENERIC_NPC_CHATS)
+            
+            # Generics are always random
+            text = random.choice(remaining)
+            seen.append(text)
+            session._npc_chat_history[generic_key] = seen
+            
+            send_npc_dialog(session, npc_id, text)
+            print(f"[{session.addr}] [PKT0x7A] Generic Bubble Chat for unknown NPC {npc_id}: \"{text}\"")
             return
 
     pkt = build_start_skit_packet(npc_id, dialogue_id, mission_id)
