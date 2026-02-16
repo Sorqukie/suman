@@ -877,6 +877,7 @@ NPC_CHATS.update({
     "sdslave": NPC_CHATS["slave"],
     
     # Swamp Road North
+    "srnmayor": NPC_CHATS["villager"],
     "srnmerchant": NPC_CHATS["merchant"],
     "srntrainer": NPC_CHATS["trainer"],
 })
