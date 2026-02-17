@@ -42,9 +42,19 @@ def write_enttype_gear(bb, gear):
     bb.write_method_6(gear["gearID"], GearType.GEARTYPE_BITSTOSEND)
     bb.write_method_6(gear["tier"], GearType.const_176)
 
-    bb.write_method_6(gear.get("rune1", 0), class_64.const_101)
-    bb.write_method_6(gear.get("rune2", 0), class_64.const_101)
-    bb.write_method_6(gear.get("rune3", 0), class_64.const_101)
+    runes = gear.get("runes")
+    if isinstance(runes, (list, tuple)) and len(runes) >= 3:
+        rune1 = int(runes[0])
+        rune2 = int(runes[1])
+        rune3 = int(runes[2])
+    else:
+        rune1 = int(gear.get("rune1", 0))
+        rune2 = int(gear.get("rune2", 0))
+        rune3 = int(gear.get("rune3", 0))
+
+    bb.write_method_6(rune1, class_64.const_101)
+    bb.write_method_6(rune2, class_64.const_101)
+    bb.write_method_6(rune3, class_64.const_101)
 
     colors = gear.get("colors")
     if isinstance(colors, (list, tuple)) and len(colors) >= 2:
