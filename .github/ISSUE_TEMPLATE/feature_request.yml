@@ -2,7 +2,7 @@ name: Feature Request
 description: Suggest an idea for this project.
 labels: ["feature"]
 assignees:
-  ["Telahair", "Neodevils", "michii18", "ekmekler", "DarkneesGlow", "dullK-jpg"]
+  ["michii18", "dullK-jpg"]
 body:
   - type: textarea
     id: feature-description
