@@ -13,6 +13,7 @@ from globals import (
     send_hp_update,
     send_quest_progress,
     record_dungeon_kill,
+    handle_entity_destroy_server,
     get_npc_props,
     XP_CAP_PER_KILL,
     send_pet_xp_update,

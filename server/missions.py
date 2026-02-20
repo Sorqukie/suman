@@ -85,3 +85,20 @@ def get_total_mission_defs() -> int:
     if _MISSION_DEFS_BY_ID is None:
         load_mission_defs()
     return _MISSION_MAX_ID
+
+def get_mission_by_dungeon(dungeon_name: str) -> Optional[int]:
+    """
+    Finds the Mission ID associated with a given dungeon name.
+    Returns None if no mission is linked to this dungeon.
+    """
+    if _MISSION_DEFS_BY_ID is None:
+        load_mission_defs()
+    
+    normalized_target = (dungeon_name or "").strip().lower()
+    
+    for mid, defs in _MISSION_DEFS_BY_ID.items():
+        dungeon = defs.get("Dungeon")
+        if dungeon and str(dungeon).strip().lower() == normalized_target:
+            return mid
+            
+    return None

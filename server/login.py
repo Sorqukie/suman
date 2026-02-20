@@ -31,7 +31,9 @@ CLIENT_SPAWN_NPC_LEVELS = {
     "EmeraldGlades", "EmeraldGladesHard",
     "Castle", "CastleHard",
     "ShazariDesert", "ShazariDesertHard",
-    "JadeCity", "JadeCityHard"
+    "ShazariDesert", "ShazariDesertHard",
+    "JadeCity", "JadeCityHard",
+    "TutorialBoat"
 }
 CLIENT_SPAWN_FALLBACK_SEC = 5.0
 
@@ -235,6 +237,16 @@ def handle_login_character_create(session, data):
         "skinColor": skin_color,
         "shirtColor": shirt_color,
         "pantColor": pant_color,
+        # Inject Initial Mission 1 (DefendTheShip)
+        # state 1 = active
+        "missions": {
+            "1": {
+                "MissionID": 1,
+                "uid": 1,
+                "state": 1,
+                "progress": 0
+            }
+        }
     })
 
     session.char_list.append(new_char)
@@ -485,11 +497,13 @@ def handle_gameserver_login(session, data):
     else:
         _spawn_server_level_npcs_for_session(session, force_reload=is_dungeon)
 
-    # Initial Room Event Start for TutorialDungeon to trigger client-side scripts
-    if session.current_level == "TutorialDungeon":
-        # Try triggering Room 0 and Room 1 to cover bases
+    # Initial Room Event Start for TutorialDungeon/TutorialBoat to trigger client-side scripts
+    if session.current_level in ("TutorialDungeon", "TutorialBoat"):
+        # Try triggering Room 0, 1, 2, 3 to cover bases for cinematic
         send_room_event_start(session, 0, True)
         send_room_event_start(session, 1, True)
+        send_room_event_start(session, 2, True)  # Possible Cinematic ID
+        send_room_event_start(session, 3, True)
         # Send initial parrot dialogue (Pecky)
         send_npc_dialog(session, 384606, "Squawk! Goblins! Goblins everywhere! Help Pecky!")
         print(f"[{session.addr}] Sent Room Event Start and Parrot Chat for TutorialDungeon")
