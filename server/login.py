@@ -33,7 +33,8 @@ CLIENT_SPAWN_NPC_LEVELS = {
     "ShazariDesert", "ShazariDesertHard",
     "ShazariDesert", "ShazariDesertHard",
     "JadeCity", "JadeCityHard",
-    "TutorialBoat"
+    "TutorialBoat",
+    "TutorialDungeon"
 }
 CLIENT_SPAWN_FALLBACK_SEC = 5.0
 
@@ -493,17 +494,24 @@ def handle_gameserver_login(session, data):
             send_quest_progress(session, 0)
             # Some clients may not emit NPC 0x08 spawns for dungeon maps in non-dev mode.
             # Fallback keeps the dungeon playable instead of leaving it empty.
-            _start_client_spawn_fallback(session, force_reload=is_dungeon)
+            # Skip fallback for TutorialBoat and TutorialDungeon — the SWF handles its own entity spawning
+            # and the fallback would create duplicate NPCs on top of client-spawned ones.
+            if session.current_level not in ("TutorialBoat", "TutorialDungeon"):
+                _start_client_spawn_fallback(session, force_reload=is_dungeon)
     else:
         _spawn_server_level_npcs_for_session(session, force_reload=is_dungeon)
 
-    # Initial Room Event Start for TutorialDungeon/TutorialBoat to trigger client-side scripts
-    if session.current_level in ("TutorialDungeon", "TutorialBoat"):
-        # Try triggering Room 0, 1, 2, 3 to cover bases for cinematic
+    # Initial Room Event Start for tutorial levels to trigger client-side scripts
+    if session.current_level == "TutorialDungeon":
+        # TutorialDungeon: send room event 0 + Pecky parrot dialog
         send_room_event_start(session, 0, True)
-        send_room_event_start(session, 1, True)
-        send_room_event_start(session, 2, True)  # Possible Cinematic ID
-        send_room_event_start(session, 3, True)
-        # Send initial parrot dialogue (Pecky)
         send_npc_dialog(session, 384606, "Squawk! Goblins! Goblins everywhere! Help Pecky!")
-        print(f"[{session.addr}] Sent Room Event Start and Parrot Chat for TutorialDungeon")
+        print(f"[{session.addr}] Sent Room Event Start (0) + Pecky Chat for TutorialDungeon")
+    elif session.current_level == "TutorialBoat":
+        # TutorialBoat: ONLY send room event 0.
+        # The SWF cue system (a_Room_TutorialBoat_R01) handles ALL dialogue,
+        # wave spawning, goblin boarding animations, and Kraken cinematics internally
+        # via Script_TheStorm, Script_BeAlert, etc. Do NOT send any extra NPC dialog
+        # packets — the SWF's parrot & captain dialogue are scripted in the cue system.
+        send_room_event_start(session, 0, True)
+        print(f"[{session.addr}] Sent Room Event Start (0 only) for TutorialBoat")

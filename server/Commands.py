@@ -2602,6 +2602,14 @@ def handle_grant_reward(session, data):
     # APPLY XP REWARD (Critical for client-side mobs)
     # ---------------------------------------------------------
     if exp > 0:
+        # Server-side XP recalculation: don't trust client-reported XP
+        from game_data import calculate_npc_exp
+        if ent_name:
+            npc_level = int(ent_type_data.get("Level", "1"))
+            server_xp = calculate_npc_exp(ent_name, npc_level)
+            if server_xp > 0:
+                exp = min(exp, server_xp)  # Cap at server-calculated value
+        
         # 1. Send XP Packet to Client
         from globals import send_xp_reward
         send_xp_reward(session, exp)
