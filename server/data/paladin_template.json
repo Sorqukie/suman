@@ -58,16 +58,29 @@
         }
     ],
     "CurrentLevel": {
-        "name": "TutorialBoat",
-        "x": 0,
-        "y": 0
-    },
-    "PreviousLevel": {
         "name": "NewbieRoad",
         "x": 1422,
         "y": 827
     },
-    "inventoryGears": [],
+    "PreviousLevel": {
+        "name": "TutorialBoat",
+        "x": 0,
+        "y": 0
+    },
+    "inventoryGears": [
+        {
+            "gearID": 1,
+            "tier": 0,
+            "runes": [0, 0, 0],
+            "colors": [0, 0]
+        },
+        {
+            "gearID": 13,
+            "tier": 0,
+            "runes": [0, 0, 0],
+            "colors": [0, 0]
+        }
+    ],
     "gearSets": [],
     "mounts": [1],
     "pets": [],
@@ -83,20 +96,20 @@
     "consumables": [],
     "missions": {},
     "friends": [],
-  "learnedAbilities": [
-    {
-        "abilityID": 20,
-        "rank": 1
-    },
-    {
-        "abilityID": 24,
-        "rank": 1
-    }
-  ],
-  "activeAbilities": [
-      20,
-      24
-  ],
+    "learnedAbilities": [
+        {
+            "abilityID": 20,
+            "rank": 1
+        },
+        {
+            "abilityID": 24,
+            "rank": 1
+        }
+    ],
+    "activeAbilities": [
+        20,
+        24
+    ],
     "craftTalentPoints": [],
     "talentPoints": {},
     "magicForge": {

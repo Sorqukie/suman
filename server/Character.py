@@ -26,28 +26,28 @@ from globals import GS, send_premium_purchase
 # Each sub-list is [GearID, Rune1, Rune2, Rune3, Color1, Color2]
 DEFAULT_GEAR = {
     "paladin": [
-        [1, 0, 0, 0, 0, 0],  # Shield
-        [13, 0, 0, 0, 0, 0],  # Sword
-        [0, 0, 0, 0, 0, 0],  # Gloves
-        [0, 0, 0, 0, 0, 0],  # Hat
-        [0, 0, 0, 0, 0, 0],  # Armor
-        [0, 0, 0, 0, 0, 0],  # Boots
+        [0, 0, 0, 0, 0, 0],   # Armor
+        [0, 0, 0, 0, 0, 0],   # Gloves
+        [0, 0, 0, 0, 0, 0],   # Boots
+        [0, 0, 0, 0, 0, 0],   # Hat
+        [1, 0, 0, 0, 0, 0],   # Sword (AxeStarter1)
+        [13, 0, 0, 0, 0, 0],  # Shield (ShieldStarter1)
     ],
     "rogue": [
-        [39, 0, 0, 0, 0, 0],  # Off Hand/Shield
-        [27, 0, 0, 0, 0, 0],  # Sword
-        [0, 0, 0, 0, 0, 0],  # Gloves
-        [0, 0, 0, 0, 0, 0],  # Hat
-        [0, 0, 0, 0, 0, 0],  # Armor
-        [0, 0, 0, 0, 0, 0],  # Boots
+        [0, 0, 0, 0, 0, 0],   # Armor
+        [0, 0, 0, 0, 0, 0],   # Gloves
+        [0, 0, 0, 0, 0, 0],   # Boots
+        [0, 0, 0, 0, 0, 0],   # Hat
+        [27, 0, 0, 0, 0, 0],  # Sword (SaberStarter1)
+        [39, 0, 0, 0, 0, 0],  # Shield/Offhand (OffhandStarter1)
     ],
     "mage": [
-        [53, 0, 0, 0, 0, 0],  # Staff
-        [65, 0, 0, 0, 0, 0],  # Focus/Shield
-        [0, 0, 0, 0, 0, 0],  # Gloves
-        [0, 0, 0, 0, 0, 0],  # Hat
-        [0, 0, 0, 0, 0, 0],  # Robe
-        [0, 0, 0, 0, 0, 0],  # Boots
+        [0, 0, 0, 0, 0, 0],   # Armor/Robe
+        [0, 0, 0, 0, 0, 0],   # Gloves
+        [0, 0, 0, 0, 0, 0],   # Boots
+        [0, 0, 0, 0, 0, 0],   # Hat
+        [53, 0, 0, 0, 0, 0],  # Staff (FireStaffStarter1)
+        [65, 0, 0, 0, 0, 0],  # Focus/Shield (FocusStarter1)
     ],
 }
 

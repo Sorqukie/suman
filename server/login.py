@@ -238,16 +238,8 @@ def handle_login_character_create(session, data):
         "skinColor": skin_color,
         "shirtColor": shirt_color,
         "pantColor": pant_color,
-        # Inject Initial Mission 1 (DefendTheShip)
-        # state 1 = active
-        "missions": {
-            "1": {
-                "MissionID": 1,
-                "uid": 1,
-                "state": 1,
-                "progress": 0
-            }
-        }
+        # Remove initial mission since we're starting at Wolf's End
+        "missions": {}
     })
 
     session.char_list.append(new_char)
