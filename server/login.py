@@ -382,6 +382,12 @@ def handle_gameserver_login(session, data):
     session.current_character = char["name"]
     session.current_char_dict = char
     session.current_level     = target_level
+    # Ensure custom NPC dialogue rotation restarts on fresh world enter.
+    try:
+        from Commands import reset_dialogue_runtime_state
+        reset_dialogue_runtime_state(session, old_level=previous_level, new_level=target_level)
+    except Exception as ex:
+        print(f"[{session.addr}] [DialogReset] skipped during world login: {ex}")
 
     _purge_same_character_ghosts(session, session.user_id, session.current_character)
 

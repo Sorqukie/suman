@@ -2,11 +2,10 @@ import json
 import os
 import struct
 import random
-import re
 import time
 
 from bitreader import BitReader
-from constants import GearType, class_3, PowerType, Game, class_119, PET_TYPES, get_egg_id, Entity
+from constants import GearType, class_3, PowerType, Game, class_119, PET_TYPES, get_egg_id
 from BitBuffer import BitBuffer
 from globals import build_start_skit_packet
 from missions import get_mission_extra
@@ -14,949 +13,610 @@ from accounts import save_characters
 from globals import send_gold_reward, send_gear_reward, send_hp_update, send_material_reward, GS, send_npc_dialog, send_consumable_reward, send_charm_reward, send_mount_reward, send_dye_reward, send_new_pet_packet, get_npc_props
 from game_data import get_random_gear_id
 from data.npc_chats import NPC_CHATS
+from data.custom_npc_dialogues import CUSTOM_DIALOGUES
 
-# ── SPECIAL STORY NPCs ──
-# These NPCs have unique sequential dialog that should NEVER be replaced with generic NPC chat.
-# They form part of a narrative sequence and must maintain story integrity.
-# Dialog starters match their placement:
-#   - lubu: "Third Place, LuBu."
-#   - clintt: "First Place, Clintt."
-#   - purplered: "First Place, PurpleRed."
-#   - jeromelin: "Fourth Place, JeromeLin."
-LOCKED_HALLOWEEN_STATUE_DIALOGS = {
-    "clintt": (
-        "First Place, Clintt.",
-        "Her mastery of magic...",
-        "And prowess with a staff.",
-        "Shamed the Green Knight...",
-        "And gave her the last laugh.",
-    ),
-    "purplered": (
-        "First Place, PurpleRed.",
-        "With arcane power and skill...",
-        "The Green Knight did she slay.",
-        "Now Purple and Red...",
-        "Are the colors of the day.",
-    ),
-    "lubu": (
-        "Third Place, LuBu.",
-        "With divine might in his arms...",
-        "And holy vengeance in his swing...",
-        "LuBu cut down the Green Knight.",
-        "For glory and his King.",
-    ),
-    "jeromelin": (
-        "Fourth Place, JeromeLin.",
-        "From the shadows he struck...",
-        "His blade quick and true.",
-        "JeromeLin beat the Green Knight...",
-        "Many more time than did you.",
-    ),
-}
-STORY_NPCS = ["clintt", "lubu", "purplered", "jeromelin"]
-STORY_NPC_LEVEL_PREFIX = "swamproadnorth"
-WORLD_NPCS_DIR = os.path.join(os.path.dirname(__file__), "world_npcs")
-STORY_NPC_ALIASES = {
-    "specialhalloweenstatuethird": "lubu",
-    "specialhalloweenstatuethirdhard": "lubu",
-    "specialhalloweenstatuefirst": "clintt",
-    "specialhalloweenstatuefirsthard": "clintt",
-    "specialhalloweenstatuesecond": "purplered",
-    "specialhalloweenstatuesecondhard": "purplered",
-    "specialhalloweenstatuefourth": "jeromelin",
-    "specialhalloweenstatuefourthhard": "jeromelin",
-}
-STORY_STATUE_RELATIVE_INDICES = {
-    27: "lubu",
-    31: "purplered",
-    32: "clintt",
-    33: "jeromelin",
-}
-STORY_STATUE_TIEBREAK = {
-    "clintt": 0,
-    "purplered": 1,
-    "lubu": 2,
-    "jeromelin": 3,
+# Special statue talks: keep these 4 statues isolated from mission/skit flow.
+SPECIAL_STATUE_LEVELS = {"SwampRoadNorth", "SwampRoadNorthHard"}
+
+# Direct IDs from static level files and patched client packets.
+SPECIAL_STATUE_BY_ID = {
+    # SwampRoadNorth
+    1782341: "LuBu",       # Special_Halloween_Statue_Third
+    2110021: "Clintt",     # Special_Halloween_Statue_First
+    2044485: "PurpleRed",  # Special_Halloween_Statue_Second
+    2175557: "JeromeLin",  # Special_Halloween_Statue_Fourth
+    # SwampRoadNorthHard
+    1788422: "LuBu",       # Special_Halloween_Statue_ThirdHard
+    2116102: "Clintt",     # Special_Halloween_Statue_FirstHard
+    2050566: "PurpleRed",  # Special_Halloween_Statue_SecondHard
+    2181638: "JeromeLin",  # Special_Halloween_Statue_FourthHard
+    # Patched packet IDs observed from client
+    1808346: "LuBu",
+    2136026: "Clintt",
+    2070490: "PurpleRed",
+    2201562: "JeromeLin",
+    # Client-spawn IDs observed in remapped sessions (2026-02-22)
+    59060875: "LuBu",
+    59388555: "Clintt",
+    59323019: "PurpleRed",
+    59454091: "JeromeLin",
+    # Additional remapped IDs observed on 2026-02-22 (PalokHard crossover cases)
+    42628949: "LuBu",
+    43022165: "JeromeLin",
 }
 
-# ── GLOBAL STORY NPC STATE ──
-# Stores dialog history for Story NPCs per CHARACTER (NOT per level).
-# This ensures the sequence survives zone/level changes.
-# Format: { "char_id": { "npc_key": ["line1", "line2", ...] } }
-# When a player changes zones, their character_id stays the same, so history is preserved.
-GLOBAL_STORY_NPC_HISTORY = {}
-
-# Tracks the next dialogue index per Story NPC per character.
-# Format: { "char_id": { "npc_key": next_index } }
-# Story NPC lines do NOT cycle back to the start.
-GLOBAL_STORY_NPC_PROGRESS = {}
-
-# Stores NPC ID mappings for quick lookup per character.
-# Format: { "char_id": { "npc_key": npc_id } }
-STORY_NPC_ID_REGISTRY = {}
-
-# Stores non-story NPC dialog runtime state per character.
-# Format:
-# {
-#   "char_id": {
-#       "npc_key": {
-#           "remaining": ["line_a", "line_b", ...],
-#           "last": "line_z",
-#           "history": ["line_1", "line_2", ...]
-#       }
-#   }
-# }
-GLOBAL_REGULAR_NPC_STATE = {}
-
-MAX_REGULAR_CHAT_HISTORY = 120
-
-GENERIC_ROLE_CHAT_ALIASES = {
-    "merchant": "merchant",
-    "trainer": "trainer",
-    "guard": "guard",
-    "imperialguard": "imperialguard",
-    "villager": "villager",
-    "citizen": "citizen",
-    "acolyte": "acolyte",
-    "monk": "monk",
-    "nomad": "nomad",
-    "slave": "slave",
-    # No dedicated "mayor" chat pool exists in data.npc_chats, so map to villager.
-    "mayor": "villager",
+SPECIAL_STATUE_BY_PREFIX = {
+    0x001B: "LuBu",       # Third
+    0x0020: "Clintt",     # First
+    0x001F: "PurpleRed",  # Second
+    0x0021: "JeromeLin",  # Fourth
 }
 
-ROLE_DIALOG_EXTENSIONS = {
-    "villager": [
-        "The roads feel calmer when heroes are nearby.",
-        "We keep lanterns lit through the night.",
-        "Food has gotten expensive this season.",
-        "People sleep easier after patrols pass.",
-        "Travelers say the old bridge creaks at dawn.",
-        "A quiet morning is a rare blessing lately.",
-        "The healer says rest is as important as steel.",
-        "Everyone here knows someone who needs help.",
-        "The weather turns quickly in these parts.",
-        "A strong shield can save a whole party.",
-    ],
-    "merchant": [
-        "I mark dangerous routes on my trade map.",
-        "Good boots are worth every coin on long roads.",
-        "Prices rise when caravans go missing.",
-        "A repaired buckle can save an entire set of armor.",
-        "Potion demand always spikes after stormy nights.",
-        "I buy in bulk when escort guards are available.",
-        "Steel and salt move faster than silk these days.",
-        "Adventurers prefer supplies they can trust.",
-        "Reliable ropes sell out before mountain runs.",
-        "A smart buyer plans for the return trip too.",
-    ],
-    "trainer": [
-        "Footwork first, power second.",
-        "A clean block is better than a reckless swing.",
-        "Recover your stance after every strike.",
-        "Watch your timing, not just your target.",
-        "Controlled breathing wins long fights.",
-        "Training is repetition done with focus.",
-        "Your guard should move before your fear does.",
-        "Discipline is built between battles.",
-        "Never waste motion when you can stay efficient.",
-        "Learn the terrain before blades are drawn.",
-    ],
-    "guard": [
-        "We rotate watch posts every few hours.",
-        "Report unusual tracks as soon as you spot them.",
-        "Night watch has been extended this week.",
-        "Checkpoints stay active until sunrise.",
-        "We escort families before we escort cargo.",
-        "Suspicious movement gets logged immediately.",
-        "Stay inside the marked routes after dark.",
-        "Barricades hold better when people stay calm.",
-        "Our patrol lines overlap for a reason.",
-        "Keep your torch dry and your route simple.",
-    ],
-    "imperialguard": [
-        "Imperial patrols are enforcing strict route checks.",
-        "Orders are clear: protect civilians first.",
-        "Discipline keeps this region standing.",
-        "Keep your papers ready at major gates.",
-        "Unauthorized movement is being tracked.",
-        "We hold formation even under pressure.",
-        "The Empire expects clean reports from every post.",
-        "Security drills are mandatory this month.",
-        "Supplies are protected by armed convoy.",
-        "Alert commands will not be repeated twice.",
-    ],
-    "citizen": [
-        "The market opens early when roads are safe.",
-        "Families plan around the patrol bell now.",
-        "Work never stops, but rumors travel faster.",
-        "Most folks avoid side streets after sunset.",
-        "People trade news while waiting in line.",
-        "Repairs are happening all across town.",
-        "Crowds gather quickly when guards pass by.",
-        "Every district has its own worries these days.",
-        "Nobody forgets the sound of last week's alarm.",
-        "Routine keeps people steady.",
-    ],
-    "acolyte": [
-        "Quiet prayer helps in uncertain times.",
-        "We tend the wounded until dawn when needed.",
-        "Light and patience carry many burdens.",
-        "Take water and rest before your next mission.",
-        "Mercy is strongest when it is practical.",
-        "Keep hope alive through small acts.",
-        "The shrine doors remain open to all travelers.",
-        "Healing takes time and discipline.",
-        "Peace begins with measured steps.",
-        "Even warriors need stillness.",
-    ],
-    "monk": [
-        "A calm mind sharpens every technique.",
-        "Balance is trained, not gifted.",
-        "Silence often reveals the safest path.",
-        "Strength without control burns out quickly.",
-        "Patience is a weapon too.",
-        "Study your breath before your blade.",
-        "Harmony in movement prevents mistakes.",
-        "Awareness protects better than anger.",
-        "Steady hands come from steady thoughts.",
-        "A focused spirit endures longer.",
-    ],
-    "nomad": [
-        "We move where water and safety allow.",
-        "Campfires are small when the winds are loud.",
-        "Routes shift with every season.",
-        "Travel light and plan two exits.",
-        "Tracks tell stories if you read them early.",
-        "Sand and mud both hide danger well.",
-        "Caravans survive by staying adaptable.",
-        "A good scout is worth more than a fast horse.",
-        "Never ignore a sudden silence on the road.",
-        "Map the shade before you map the distance.",
-    ],
-    "slave": [
-        "We keep working, one hour at a time.",
-        "A kind word still matters in hard places.",
-        "People survive by helping quietly.",
-        "We notice who stands up for others.",
-        "Even small relief can change a day.",
-        "Some wounds are not visible right away.",
-        "Hope is stubborn when shared.",
-        "Strength is not always loud.",
-        "Most people here just want safety.",
-        "Respect costs nothing and means everything.",
-    ],
-    "default": [
-        "Keep your gear ready before leaving town.",
-        "Shortcuts are usually the most expensive path.",
-        "Scouts say activity increases near dusk.",
-        "A prepared group returns home.",
-        "Most threats are easier to avoid than fight.",
-        "The safest route is the one you can explain.",
-        "Carry extra supplies for unexpected delays.",
-        "Good information is worth more than rumors.",
-        "Stay alert and travel with purpose.",
-        "Every region has its own kind of trouble.",
-    ],
+# Client-spawn mode can remap NPC entity IDs relative to player entity ID.
+# We resolve statues by relative index to avoid regular-NPC crossover.
+# rel_idx = (npc_id >> 16) - (client_ent_id >> 16)
+SPECIAL_STATUE_BY_REL_IDX = {
+    "SwampRoadNorth": {
+        # Canonical statue slots
+        27: "LuBu",
+        31: "PurpleRed",
+        32: "Clintt",
+        33: "JeromeLin",
+        # Observed shifted slots (+3) in some client-spawn sessions
+        30: "LuBu",
+        34: "PurpleRed",
+        35: "Clintt",
+        36: "JeromeLin",
+    },
+    "SwampRoadNorthHard": {
+        27: "LuBu",
+        31: "PurpleRed",
+        32: "Clintt",
+        33: "JeromeLin",
+        30: "LuBu",
+        34: "PurpleRed",
+        35: "Clintt",
+        36: "JeromeLin",
+    },
 }
 
-# Additional mission-focused chatter injected for all mission-related NPCs.
-QUEST_MISSION_DIALOG_EXTENSIONS = [
-    "Check your mission tracker for the next objective.",
-    "Report back after you complete the current task.",
-    "Missions unlock routes, services, and useful contacts.",
-    "If progress seems stuck, revisit your quest giver.",
-    "Some tasks require talking to multiple NPCs in sequence.",
-    "Mission updates help us keep the roads secure.",
-    "Objectives can change after each completed step.",
-    "If enemies feel too strong, finish pending missions first.",
-    "Always verify whether you must return to complete the quest.",
-    "Critical rewards are often tied to mission hand-ins.",
-    "The mission board reflects your latest progress.",
-    "A clear objective is better than a rushed detour.",
-    "Coordinate with nearby NPCs before heading out.",
-    "Completing missions keeps this region stable.",
-    "Mission chains are easier when handled one step at a time.",
-]
+# Canonical per-level relative slots used with a session-calibrated base index.
+# rel_idx = abs_idx - rel_base_abs
+SPECIAL_STATUE_BY_REL_BASE_IDX = {
+    "SwampRoadNorth": {
+        27: "LuBu",
+        31: "PurpleRed",
+        32: "Clintt",
+        33: "JeromeLin",
+    },
+    "SwampRoadNorthHard": {
+        27: "LuBu",
+        31: "PurpleRed",
+        32: "Clintt",
+        33: "JeromeLin",
+    },
+}
 
-QUEST_MISSION_NAMED_DIALOG_TEMPLATES = [
-    "{name} says your next objective is already in the tracker.",
-    "{name} says this task is not complete until you report back.",
-    "{name} says mission progress depends on the right sequence.",
-    "{name} says you should finish current quests before taking new ones.",
-    "{name} says the next mission contact is marked for you.",
-    "{name} says they are waiting for your mission update.",
-    "{name} says this region improves as mission work gets done.",
-    "{name} says your best lead is the active quest objective.",
-    "{name} says the board has new details after recent progress.",
-    "{name} says returning to the quest giver is mandatory.",
-]
+SPECIAL_STATUE_BY_CHARACTER_NAME = {
+    "specialhalloweenstatuethird": "LuBu",
+    "specialhalloweenstatuethirdhard": "LuBu",
+    "specialhalloweenstatuefirst": "Clintt",
+    "specialhalloweenstatuefirsthard": "Clintt",
+    "specialhalloweenstatuesecond": "PurpleRed",
+    "specialhalloweenstatuesecondhard": "PurpleRed",
+    "specialhalloweenstatuefourth": "JeromeLin",
+    "specialhalloweenstatuefourthhard": "JeromeLin",
+}
 
-def _build_mission_npc_keys():
-    mission_file = os.path.join(os.path.dirname(__file__), "data", "MissionTypes.json")
-    if not os.path.isfile(mission_file):
-        return set()
+SPECIAL_STATUE_DIALOG = {
+    "LuBu": "Third Place, LuBu\nWith divine might in his arms...\nAnd holy vengeance in his swing...\nLuBu cut down the Green Knight.\nFor glory and his King.",
+    "Clintt": "First Place, Clintt\nHer mastery of magic...\nAnd prowess with a staff.\nShamed the Green Knight...\nAnd gave her the last laugh.",
+    "PurpleRed": "First Place, PurpleRed\nWith arcane power and skill...\nThe Green Knight did she slay.\nNow Purple and Red...\nAre the colors of the day.",
+    "JeromeLin": "Fourth Place, JeromeLin\nFrom the shadows he struck...\nHis blade quick and true.\nJeromeLin beat the Green Knight...\nMany more time than did you.",
+}
 
+# SwampRoadNorth / SwampRoadNorthHard regular NPC IDs used by custom bubble flow.
+# Keep both static template IDs and observed client-remapped IDs to prevent
+# normal NPC <-> statue dialogue crossover in client-spawn mode.
+SWAMP_REGULAR_NPC_BY_ID = {
+    # SwampRoadNorth
+    1847877: "SRN_Mayor01",
+    1913413: "SRN_Merchant01",
+    1978949: "Ield",
+    2241093: "SRN_Trainer01",
+    # SwampRoadNorthHard (template IDs)
+    1853958: "SRN_Mayor01Hard",
+    1919494: "SRN_Merchant01Hard",
+    1985030: "IeldHard",
+    2247174: "SRN_Trainer01Hard",
+    # SwampRoadNorthHard (observed remapped packet IDs from client-spawn mode)
+    1860828: "SRN_Mayor01Hard",
+    1926364: "SRN_Merchant01Hard",
+    1991900: "IeldHard",
+    2254044: "SRN_Trainer01Hard",
+}
+
+SWAMP_REGULAR_NPC_BY_ABS_IDX = {
+    # abs_idx = npc_id >> 16
+    "SwampRoadNorth": {
+        28: "SRN_Mayor01",
+        29: "SRN_Merchant01",
+        30: "Ield",
+        34: "SRN_Trainer01",
+    },
+    "SwampRoadNorthHard": {
+        28: "SRN_Mayor01Hard",
+        29: "SRN_Merchant01Hard",
+        30: "IeldHard",
+        34: "SRN_Trainer01Hard",
+    },
+}
+
+# Canonical regular NPC relative slots used with rel-base and client-rel paths.
+SWAMP_REGULAR_NPC_BY_REL_IDX = {
+    "SwampRoadNorth": {
+        28: "SRN_Mayor01",
+        29: "SRN_Merchant01",
+        30: "Ield",
+        34: "SRN_Trainer01",
+        35: "Yolaf",
+        36: "Dane",
+    },
+    "SwampRoadNorthHard": {
+        28: "SRN_Mayor01Hard",
+        29: "SRN_Merchant01Hard",
+        30: "IeldHard",
+        34: "SRN_Trainer01Hard",
+        35: "YolafHard",
+        36: "DaneHard",
+    },
+}
+
+SWAMP_STATUE_BY_ABS_IDX = {
+    # abs_idx = npc_id >> 16
+    "SwampRoadNorth": {
+        27: "LuBu",
+        31: "PurpleRed",
+        32: "Clintt",
+        33: "JeromeLin",
+    },
+    "SwampRoadNorthHard": {
+        27: "LuBu",
+        31: "PurpleRed",
+        32: "Clintt",
+        33: "JeromeLin",
+    },
+}
+
+# Canonical relative slot for dialogue keys in SwampRoadNorth(+Hard).
+SWAMP_DIALOGUE_CANONICAL_REL_IDX = {
+    "lubu": 27,
+    "purplered": 31,
+    "clintt": 32,
+    "jeromelin": 33,
+    "srnmayor01": 28,
+    "srnmayor01hard": 28,
+    "srnmerchant01": 29,
+    "srnmerchant01hard": 29,
+    "ield": 30,
+    "ieldhard": 30,
+    "srntrainer01": 34,
+    "srntrainer01hard": 34,
+    "yolaf": 35,
+    "yolafhard": 35,
+    "dane": 36,
+    "danehard": 36,
+}
+
+_LEVEL_NPC_TEMPLATE_CACHE = {}
+
+
+def _norm_dialog_key(value):
+    return (value or "").replace(" ", "").replace("_", "").lower()
+
+
+def _npc_character_name(npc):
+    if not isinstance(npc, dict):
+        return ""
+    direct = npc.get("character_name")
+    if direct:
+        return direct
+    cue_data = npc.get("cue_data")
+    if isinstance(cue_data, dict):
+        cue_name = cue_data.get("character_name")
+        if cue_name:
+            return cue_name
+    props = npc.get("props")
+    if isinstance(props, dict):
+        return props.get("character_name", "")
+    return ""
+
+
+def _npc_display_name(npc):
+    if not isinstance(npc, dict):
+        return ""
+    return npc.get("name") or npc.get("entType") or ""
+
+
+def _npc_abs_idx(npc_id):
     try:
-        with open(mission_file, "r", encoding="utf-8") as f:
+        return int(npc_id) >> 16
+    except Exception:
+        return None
+
+
+def _get_level_cache_dict(session, attr_name):
+    state = getattr(session, attr_name, None)
+    if not isinstance(state, dict):
+        state = {}
+        setattr(session, attr_name, state)
+    return state
+
+
+def _get_level_cached_rel_base(session, level_name):
+    state = _get_level_cache_dict(session, "_npc_rel_base_by_level")
+    return state.get(level_name or "")
+
+
+def _set_level_cached_rel_base(session, level_name, rel_base_abs):
+    if rel_base_abs is None:
+        return
+    state = _get_level_cache_dict(session, "_npc_rel_base_by_level")
+    state[level_name or ""] = int(rel_base_abs)
+
+
+def _get_pinned_dialogue_key(session, level_name, npc_id):
+    state = _get_level_cache_dict(session, "_dialogue_key_pin_by_level")
+    level_state = state.get(level_name or "")
+    if not isinstance(level_state, dict):
+        return None
+    return level_state.get(int(npc_id))
+
+
+def _pin_dialogue_key(session, level_name, npc_id, dialogue_key):
+    if not dialogue_key:
+        return
+    state = _get_level_cache_dict(session, "_dialogue_key_pin_by_level")
+    level_key = level_name or ""
+    level_state = state.get(level_key)
+    if not isinstance(level_state, dict):
+        level_state = {}
+        state[level_key] = level_state
+    level_state[int(npc_id)] = dialogue_key
+
+
+def _unpin_dialogue_key(session, level_name, npc_id):
+    state = _get_level_cache_dict(session, "_dialogue_key_pin_by_level")
+    level_state = state.get(level_name or "")
+    if isinstance(level_state, dict):
+        level_state.pop(int(npc_id), None)
+
+
+def _canonical_rel_idx_for_dialogue_key(dialogue_key):
+    return SWAMP_DIALOGUE_CANONICAL_REL_IDX.get(_norm_dialog_key(dialogue_key))
+
+
+def _maybe_seed_level_rel_base(session, level_name, npc_id, dialogue_key):
+    canonical_rel = _canonical_rel_idx_for_dialogue_key(dialogue_key)
+    abs_idx = _npc_abs_idx(npc_id)
+    if canonical_rel is None or abs_idx is None:
+        return None
+    estimated_base = abs_idx - canonical_rel
+    existing = _get_level_cached_rel_base(session, level_name)
+    if existing is None:
+        _set_level_cached_rel_base(session, level_name, estimated_base)
+        return estimated_base
+    return existing
+
+
+def resolve_swamp_regular_npc_name(level_name, npc_id, client_ent_id=None, rel_base_abs=None):
+    direct_name = SWAMP_REGULAR_NPC_BY_ID.get(npc_id)
+    if direct_name:
+        return direct_name
+
+    abs_idx = _npc_abs_idx(npc_id)
+    if abs_idx is None:
+        return None
+
+    # 1) Session-calibrated relative base resolution (most stable during a zone session).
+    if rel_base_abs is not None:
+        level_rel_map = SWAMP_REGULAR_NPC_BY_REL_IDX.get(level_name, {})
+        mapped = level_rel_map.get(abs_idx - int(rel_base_abs))
+        if mapped:
+            return mapped
+
+    # 2) Client entity-relative fallback.
+    if client_ent_id is not None:
+        try:
+            client_abs = int(client_ent_id) >> 16
+        except Exception:
+            client_abs = None
+        if client_abs is not None:
+            level_rel_map = SWAMP_REGULAR_NPC_BY_REL_IDX.get(level_name, {})
+            mapped = level_rel_map.get(abs_idx - client_abs)
+            if mapped:
+                return mapped
+
+    # 3) Absolute slot fallback.
+    level_map = SWAMP_REGULAR_NPC_BY_ABS_IDX.get(level_name, {})
+    if not level_map:
+        return None
+    return level_map.get(abs_idx)
+
+
+def _get_level_npc_template_map(level_name):
+    if not level_name:
+        return {}
+
+    level_key = str(level_name).strip()
+    cached = _LEVEL_NPC_TEMPLATE_CACHE.get(level_key)
+    if isinstance(cached, dict):
+        return cached
+
+    world_npcs_dir = os.path.join(os.path.dirname(__file__), "world_npcs")
+    json_path = os.path.join(world_npcs_dir, f"{level_key}.json")
+    try:
+        with open(json_path, "r", encoding="utf-8") as f:
             rows = json.load(f)
     except Exception:
-        return set()
+        _LEVEL_NPC_TEMPLATE_CACHE[level_key] = {}
+        return {}
 
-    keys = set()
+    idx_map = {}
     for row in rows:
         if not isinstance(row, dict):
             continue
-
-        for field_name in ("ContactName", "ReturnName"):
-            raw_name = row.get(field_name)
-            normalized = str(raw_name or "").replace(" ", "").replace("_", "").lower()
-            if not normalized:
-                continue
-
-            keys.add(normalized)
-            keys.add(re.sub(r"\d+$", "", normalized))
-
-            if normalized.endswith("hard"):
-                no_hard = normalized[:-4]
-                keys.add(no_hard)
-                keys.add(re.sub(r"\d+$", "", no_hard))
-
-    keys.discard("")
-    return keys
-
-MISSION_NPC_KEYS = _build_mission_npc_keys()
-
-def _build_level_interactable_index_maps():
-    maps = {}
-    if not os.path.isdir(WORLD_NPCS_DIR):
-        return maps
-
-    for filename in os.listdir(WORLD_NPCS_DIR):
-        if not filename.lower().endswith(".json"):
+        raw_id = row.get("id")
+        if not isinstance(raw_id, int) or raw_id <= 0:
             continue
-
-        level_key = filename[:-5].strip().lower()
-        json_path = os.path.join(WORLD_NPCS_DIR, filename)
-        try:
-            with open(json_path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-        except Exception:
+        abs_idx = raw_id >> 16
+        if abs_idx < 0:
             continue
+        if abs_idx not in idx_map:
+            idx_map[abs_idx] = row
 
-        level_map = {}
-        for npc in data:
-            if not isinstance(npc, dict):
-                continue
-            if int(npc.get("team", 0) or 0) != 3:
-                continue
+    _LEVEL_NPC_TEMPLATE_CACHE[level_key] = idx_map
+    return idx_map
 
-            character_name = (npc.get("character_name") or "").strip()
-            if not character_name:
-                continue
 
-            npc_id = int(npc.get("id", 0) or 0)
-            if npc_id <= 0:
-                continue
-
-            idx = npc_id >> 16
-            normalized_name = character_name.replace(" ", "").replace("_", "").lower()
-            if normalized_name:
-                level_map[idx] = normalized_name
-
-        if level_map:
-            maps[level_key] = level_map
-
-    return maps
-
-LEVEL_INTERACTABLE_INDEX_MAPS = _build_level_interactable_index_maps()
-
-def _ensure_story_npc_state(char_id):
-    """Initialize per-character Story NPC state containers if missing."""
-    if char_id not in GLOBAL_STORY_NPC_HISTORY:
-        GLOBAL_STORY_NPC_HISTORY[char_id] = {}
-    if char_id not in GLOBAL_STORY_NPC_PROGRESS:
-        GLOBAL_STORY_NPC_PROGRESS[char_id] = {}
-    if char_id not in STORY_NPC_ID_REGISTRY:
-        STORY_NPC_ID_REGISTRY[char_id] = {}
-
-def _get_story_npc_lines(npc_key):
-    # Keep the 4 SwampRoadNorth Halloween statues fully isolated from NPC_CHATS edits.
-    if npc_key in LOCKED_HALLOWEEN_STATUE_DIALOGS:
-        return list(LOCKED_HALLOWEEN_STATUE_DIALOGS[npc_key])
-    return NPC_CHATS.get(npc_key, ["..."])
-
-def _send_story_npc_dialog(session, npc_id, npc_key, source_tag):
+def _resolve_npc_template_from_client_id(level_name, npc_id, client_ent_id=None):
     """
-    Send the next Story NPC line without depending on clientEntID.
-    Once all lines are consumed, do not repeat.
+    Best-effort mapping for client-spawned NPC IDs that don't exist in session.entities.
+    Returns (npc_template_dict_or_none, matched_abs_index_or_none).
     """
-    char_id = session.current_character or "unknown"
-    _ensure_story_npc_state(char_id)
-    level_name = getattr(session, "current_level", None)
-
-    STORY_NPC_ID_REGISTRY[char_id][npc_key] = npc_id
-    if _is_story_npc_level(level_name):
-        _cache_story_statue_id(session, level_name, npc_id, npc_key)
-        client_ent_id = getattr(session, "clientEntID", None)
-        if isinstance(client_ent_id, int) and client_ent_id > 0:
-            _cache_story_player_idx(session, level_name, client_ent_id >> 16)
-
-    all_lines = _get_story_npc_lines(npc_key)
-    next_index = GLOBAL_STORY_NPC_PROGRESS[char_id].get(npc_key, 0)
-
-    if next_index >= len(all_lines):
-        print(
-            f"[{session.addr}] [PKT0x7A] STORY NPC ({source_tag}) {npc_key}: "
-            f"dialog exhausted, skipping repeat (Character: {char_id})"
-        )
-        return
-
-    text = all_lines[next_index]
-    GLOBAL_STORY_NPC_PROGRESS[char_id][npc_key] = next_index + 1
-
-    seen = GLOBAL_STORY_NPC_HISTORY[char_id].get(npc_key, [])
-    if text not in seen:
-        seen.append(text)
-    GLOBAL_STORY_NPC_HISTORY[char_id][npc_key] = seen
-
-    if not hasattr(session, "_npc_chat_history"):
-        session._npc_chat_history = {}
-    session._npc_chat_history[npc_key] = list(seen)
-
-    send_npc_dialog(session, npc_id, text)
-    print(
-        f"[{session.addr}] [PKT0x7A] STORY NPC ({source_tag}) {npc_key}: \"{text}\" "
-        f"(Character: {char_id}, Line {next_index + 1}/{len(all_lines)})"
-    )
-
-def _ensure_regular_npc_state(char_id):
-    if char_id not in GLOBAL_REGULAR_NPC_STATE:
-        GLOBAL_REGULAR_NPC_STATE[char_id] = {}
-
-def _norm_npc_key(value):
-    return (value or "").replace(" ", "").replace("_", "").lower()
-
-def _canonical_story_npc_key(value):
-    key = _norm_npc_key(value)
-    if key in STORY_NPCS:
-        return key
-    return STORY_NPC_ALIASES.get(key)
-
-def _norm_identity_name(value):
-    return re.sub(r"[^a-z0-9]+", "", str(value or "").strip().lower())
-
-def _level_cache_key(level_name):
-    return (level_name or "").strip().lower()
-
-def _ensure_story_level_cache(session, attr_name):
-    cache = getattr(session, attr_name, None)
-    if not isinstance(cache, dict):
-        cache = {}
-        setattr(session, attr_name, cache)
-    return cache
-
-def _cache_story_player_idx(session, level_name, player_idx):
-    try:
-        idx = int(player_idx)
-    except Exception:
-        return
-    cache = _ensure_story_level_cache(session, "_story_player_idx_by_level")
-    cache[_level_cache_key(level_name)] = idx
-
-def _get_cached_story_player_idx(session, level_name):
-    cache = _ensure_story_level_cache(session, "_story_player_idx_by_level")
-    value = cache.get(_level_cache_key(level_name))
-    try:
-        return int(value) if value is not None else None
-    except Exception:
-        return None
-
-def _cache_story_statue_id(session, level_name, npc_id, story_key):
-    if story_key not in STORY_NPCS:
-        return
-    try:
-        nid = int(npc_id)
-    except Exception:
-        return
-    top = _ensure_story_level_cache(session, "_story_statue_id_cache")
-    lvl = top.setdefault(_level_cache_key(level_name), {})
-    if not isinstance(lvl, dict):
-        lvl = {}
-        top[_level_cache_key(level_name)] = lvl
-    lvl[nid] = story_key
-
-def _get_cached_story_statue_key(session, level_name, npc_id):
-    try:
-        nid = int(npc_id)
-    except Exception:
-        return None
-    top = _ensure_story_level_cache(session, "_story_statue_id_cache")
-    lvl = top.get(_level_cache_key(level_name))
-    if not isinstance(lvl, dict):
-        return None
-    story_key = lvl.get(nid)
-    return story_key if story_key in STORY_NPCS else None
-
-def _get_story_statue_relative_indices(level_name):
-    if not _is_story_npc_level(level_name):
-        return {}
-    return STORY_STATUE_RELATIVE_INDICES
-
-def _resolve_active_client_ent_id(session, level_name):
-    if not _is_story_npc_level(level_name):
-        return None
-
-    current_name_norm = _norm_identity_name(getattr(session, "current_character", None))
-    known_eid = getattr(session, "clientEntID", None)
-    entities = getattr(session, "entities", {})
-
-    if isinstance(known_eid, int) and known_eid > 0 and isinstance(entities, dict):
-        ent = entities.get(known_eid)
-        if isinstance(ent, dict) and ent.get("is_player"):
-            ent_name = ent.get("ent_name") or ent.get("name")
-            if not current_name_norm or _norm_identity_name(ent_name) == current_name_norm:
-                _cache_story_player_idx(session, level_name, known_eid >> 16)
-                return known_eid
-
-    if not isinstance(entities, dict):
-        return None
-
-    for entity_id, ent in entities.items():
-        if not isinstance(ent, dict):
-            continue
-        if not ent.get("is_player"):
-            continue
-        ent_name = ent.get("ent_name") or ent.get("name")
-        if current_name_norm and _norm_identity_name(ent_name) != current_name_norm:
-            continue
-        try:
-            eid = int(entity_id)
-        except Exception:
-            continue
-        _cache_story_player_idx(session, level_name, eid >> 16)
-        return eid
-
-    return None
-
-def _select_story_candidate(candidates):
-    if not candidates:
-        return None
-    candidates.sort(key=lambda item: (item[0], STORY_STATUE_TIEBREAK.get(item[1], 99)))
-    return candidates[0]
-
-def _resolve_story_key_by_relative_idx(npc_id, client_ent_id, level_name, tolerance=1):
-    story_indices = _get_story_statue_relative_indices(level_name)
-    if not story_indices:
+    idx_map = _get_level_npc_template_map(level_name)
+    if not idx_map:
         return None, None
 
     try:
-        relative_idx = (int(npc_id) - int(client_ent_id)) >> 16
+        abs_idx = int(npc_id) >> 16
     except Exception:
         return None, None
 
     candidates = []
-    for idx, story_key in story_indices.items():
-        delta = abs(relative_idx - idx)
-        if delta <= tolerance:
-            candidates.append((delta, story_key, idx))
+    seen = set()
 
-    selected = _select_story_candidate(candidates)
-    if not selected:
-        return None, relative_idx
-
-    _, story_key, matched_idx = selected
-    return story_key, matched_idx
-
-def _resolve_story_key_by_player_idx(npc_id, player_idx, level_name, tolerance=1):
-    story_indices = _get_story_statue_relative_indices(level_name)
-    if not story_indices:
-        return None, None
-
-    try:
-        relative_idx = (int(npc_id) >> 16) - int(player_idx)
-    except Exception:
-        return None, None
-
-    candidates = []
-    for idx, story_key in story_indices.items():
-        delta = abs(relative_idx - idx)
-        if delta <= tolerance:
-            candidates.append((delta, story_key, idx))
-
-    selected = _select_story_candidate(candidates)
-    if not selected:
-        return None, relative_idx
-
-    _, story_key, matched_idx = selected
-    return story_key, matched_idx
-
-def _guess_story_key_nearest(npc_id, level_name, baseline_player_idx=None):
-    story_indices = _get_story_statue_relative_indices(level_name)
-    if not story_indices:
-        return None, None
-
-    npc_abs_idx = int(npc_id) >> 16
-    if baseline_player_idx is None:
-        # Deterministic default keeps guesses stable when no player index is available.
-        baseline_player_idx = npc_abs_idx - 32
-
-    candidates = []
-    for rel_idx, story_key in story_indices.items():
-        score = abs((npc_abs_idx - rel_idx) - baseline_player_idx)
-        candidates.append((score, story_key, rel_idx))
-
-    selected = _select_story_candidate(candidates)
-    if not selected:
-        return None, baseline_player_idx
-
-    _, story_key, _ = selected
-    return story_key, baseline_player_idx
-
-def _resolve_locked_story_npc_key(session, npc_id, level_name, npc=None, client_ent_id=None):
-    if not _is_story_npc_level(level_name):
-        return None, None
-
-    # Try direct identity fields first.
-    candidate_names = []
-
-    def add_candidate(value):
-        normalized = _norm_npc_key(value)
-        if normalized and normalized not in candidate_names:
-            candidate_names.append(normalized)
-
-    if isinstance(npc, dict):
-        add_candidate(npc.get("character_name"))
-        cue_data = npc.get("cue_data") or {}
-        if isinstance(cue_data, dict):
-            add_candidate(cue_data.get("character_name"))
-        add_candidate(npc.get("entType"))
-        add_candidate(npc.get("name"))
-
-    for source in candidate_names:
-        for candidate in _derive_npc_lookup_keys(source):
-            canonical = _canonical_story_npc_key(candidate)
-            if canonical:
-                _cache_story_statue_id(session, level_name, npc_id, canonical)
-                return canonical, "LOCKED-IDENTITY"
-
-    # If we already have a specific non-statue identity, do not force index fallback.
-    # This avoids accidental statue resolution for nearby non-story NPC indices.
-    if candidate_names and not any("halloweenstatue" in name for name in candidate_names):
-        return None, None
-
-    # Stage 2: runtime cache (npc_id -> story_key) for this level.
-    cached_story_key = _get_cached_story_statue_key(session, level_name, npc_id)
-    if cached_story_key:
-        return cached_story_key, "LOCKED-INDEX"
-
-    # Stage 3: resolve using active (validated) clientEntID.
-    active_client_ent_id = _resolve_active_client_ent_id(session, level_name)
-    if active_client_ent_id is not None:
-        story_key, _ = _resolve_story_key_by_relative_idx(
-            npc_id,
-            active_client_ent_id,
-            level_name,
-            tolerance=1,
-        )
-        if story_key:
-            _cache_story_player_idx(session, level_name, active_client_ent_id >> 16)
-            _cache_story_statue_id(session, level_name, npc_id, story_key)
-            return story_key, "LOCKED-INDEX"
-
-    # Stage 4: resolve from cached player index for the same level.
-    cached_player_idx = _get_cached_story_player_idx(session, level_name)
-    if cached_player_idx is not None:
-        story_key, _ = _resolve_story_key_by_player_idx(
-            npc_id,
-            cached_player_idx,
-            level_name,
-            tolerance=1,
-        )
-        if story_key:
-            _cache_story_statue_id(session, level_name, npc_id, story_key)
-            return story_key, "LOCKED-INDEX"
-
-    # Stage 5: nearest deterministic guess (never generic for these statues).
-    baseline_player_idx = None
-    if active_client_ent_id is not None:
-        baseline_player_idx = active_client_ent_id >> 16
-    elif cached_player_idx is not None:
-        baseline_player_idx = cached_player_idx
-    elif isinstance(client_ent_id, int) and client_ent_id > 0:
-        baseline_player_idx = client_ent_id >> 16
-
-    guessed_story_key, guessed_player_idx = _guess_story_key_nearest(
-        npc_id,
-        level_name,
-        baseline_player_idx=baseline_player_idx,
-    )
-    if guessed_story_key:
-        if guessed_player_idx is not None:
-            _cache_story_player_idx(session, level_name, guessed_player_idx)
-        _cache_story_statue_id(session, level_name, npc_id, guessed_story_key)
-        return guessed_story_key, "LOCKED-GUESS"
-
-    return None, None
-
-def _derive_npc_lookup_keys(npc_type_norm):
-    keys = []
-
-    def add(k):
-        if k and k not in keys:
-            keys.append(k)
-
-    add(npc_type_norm)
-    add(re.sub(r"\d+$", "", npc_type_norm))
-
-    for key in list(keys):
-        if key.endswith("hard"):
-            no_hard = key[:-4]
-            add(no_hard)
-            add(re.sub(r"\d+$", "", no_hard))
-
-    return keys
-
-def _humanize_npc_display_name(raw_name):
-    text = (raw_name or "").strip()
-    if not text:
-        return "Traveler"
-
-    text = re.sub(r"hard$", "", text, flags=re.IGNORECASE)
-    text = text.replace("_", " ")
-    text = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", text)
-    text = re.sub(r"\d+", " ", text)
-    text = re.sub(r"\s+", " ", text).strip()
-    return text or "Traveler"
-
-def _guess_generic_npc_chat_key(npc_key):
-    normalized = _norm_npc_key(npc_key)
-    for token, chat_key in GENERIC_ROLE_CHAT_ALIASES.items():
-        if token in normalized:
-            return chat_key
-    return "villager"
-
-def _resolve_regular_npc_chat_key(raw_name, npc_id=None):
-    lookup_keys = _derive_npc_lookup_keys(_norm_npc_key(raw_name))
-
-    for key in lookup_keys:
-        if key in NPC_CHATS:
-            return key
-
-    guessed = _guess_generic_npc_chat_key(lookup_keys[0] if lookup_keys else raw_name)
-    if guessed in NPC_CHATS:
-        return guessed
-
-    if lookup_keys:
-        return lookup_keys[0]
-
-    if npc_id is not None:
-        return f"unknownnpc{npc_id}"
-    return "unknownnpc"
-
-def _is_mission_npc(npc_key, raw_name=None):
-    candidate_sources = [npc_key, raw_name]
-    for source in candidate_sources:
-        normalized = _norm_npc_key(source)
-        if not normalized:
-            continue
-
-        for candidate in _derive_npc_lookup_keys(normalized):
-            if candidate not in MISSION_NPC_KEYS:
-                continue
-            # Preserve special 4-player Story NPC flow exactly as-is.
-            if _canonical_story_npc_key(candidate):
-                continue
-            return True
-    return False
-
-def _get_role_dialog_extensions(npc_key, raw_name=None):
-    role_key = npc_key if npc_key in ROLE_DIALOG_EXTENSIONS else _guess_generic_npc_chat_key(raw_name or npc_key)
-    merged = []
-    for source_key in (role_key, "default"):
-        for line in ROLE_DIALOG_EXTENSIONS.get(source_key, []):
-            if line and line not in merged:
-                merged.append(line)
-    return merged
-
-def _get_mission_dialog_extensions(npc_key, raw_name=None):
-    if not _is_mission_npc(npc_key, raw_name):
-        return []
-
-    merged = []
-    for line in QUEST_MISSION_DIALOG_EXTENSIONS:
-        if line and line not in merged:
-            merged.append(line)
-
-    display = _humanize_npc_display_name(raw_name or npc_key)
-    for template in QUEST_MISSION_NAMED_DIALOG_TEMPLATES:
-        line = template.format(name=display)
-        if line and line not in merged:
-            merged.append(line)
-
-    return merged
-
-def _build_npc_dialog_pool(npc_key, raw_name=None):
-    explicit_lines = NPC_CHATS.get(npc_key, [])
-    merged = []
-    for line in explicit_lines:
-        if line and line not in merged:
-            merged.append(line)
-
-    if not merged:
-        fallback_key = _guess_generic_npc_chat_key(raw_name or npc_key)
-        fallback_lines = NPC_CHATS.get(fallback_key, [])
-        for line in fallback_lines:
-            if line and line not in merged:
-                merged.append(line)
-
-    for line in _get_role_dialog_extensions(npc_key, raw_name):
-        if line and line not in merged:
-            merged.append(line)
-
-    for line in _get_mission_dialog_extensions(npc_key, raw_name):
-        if line and line not in merged:
-            merged.append(line)
-
-    if not merged:
-        display = _humanize_npc_display_name(raw_name or npc_key)
-        merged.append(f"{display} nods in silence.")
-
-    return merged
-
-def _build_non_repeating_cycle(all_lines, last_line=None):
-    unique_lines = []
-    for line in all_lines:
-        if line and line not in unique_lines:
-            unique_lines.append(line)
-
-    if len(unique_lines) <= 1:
-        return unique_lines
-
-    cycle = list(unique_lines)
-    random.shuffle(cycle)
-
-    if last_line and cycle[0] == last_line:
-        for i in range(1, len(cycle)):
-            if cycle[i] != last_line:
-                cycle[0], cycle[i] = cycle[i], cycle[0]
-                break
-
-    return cycle
-
-def _send_regular_npc_dialog(session, npc_id, npc_key, all_lines, source_tag, raw_name=None):
-    char_id = session.current_character or "unknown"
-    _ensure_regular_npc_state(char_id)
-
-    char_state = GLOBAL_REGULAR_NPC_STATE[char_id]
-    npc_state = char_state.get(npc_key, {"remaining": [], "last": None, "history": []})
-
-    remaining = list(npc_state.get("remaining", []))
-    last_line = npc_state.get("last")
-    if not remaining:
-        remaining = _build_non_repeating_cycle(all_lines, last_line=last_line)
-        if not remaining:
-            print(
-                f"[{session.addr}] [PKT0x7A] NPC ({source_tag}) {npc_key}: "
-                f"no dialog lines available (Character: {char_id})"
-            )
+    def is_dialog_candidate(npc):
+        if not isinstance(npc, dict):
             return False
+        if int(npc.get("team", 0) or 0) != 3:
+            return False
+        if _npc_character_name(npc):
+            return True
+        return bool(_npc_display_name(npc))
 
-    text = remaining.pop(0)
-    history = list(npc_state.get("history", []))
-    history.append(text)
-    if len(history) > MAX_REGULAR_CHAT_HISTORY:
-        history = history[-MAX_REGULAR_CHAT_HISTORY:]
+    def add(value):
+        if not isinstance(value, int):
+            return
+        if value < 0:
+            return
+        if value in seen:
+            return
+        seen.add(value)
+        candidates.append(value)
 
-    npc_state["remaining"] = remaining
-    npc_state["last"] = text
-    npc_state["history"] = history
-    char_state[npc_key] = npc_state
-
-    if not hasattr(session, "_npc_chat_history"):
-        session._npc_chat_history = {}
-    session._npc_chat_history[npc_key] = list(history)
-
-    send_npc_dialog(session, npc_id, text)
-    print(
-        f"[{session.addr}] [PKT0x7A] NPC ({source_tag}) {npc_key}: \"{text}\" "
-        f"(Character: {char_id}, Seen={len(history)}, RemainingCycle={len(remaining)})"
-    )
-    return True
-
-def _is_story_npc_level(level_name):
-    return (level_name or "").strip().lower().startswith(STORY_NPC_LEVEL_PREFIX)
-
-def _get_level_index_map(level_name):
-    normalized = (level_name or "").strip().lower()
-    if not normalized:
-        return None
-
-    exact = LEVEL_INTERACTABLE_INDEX_MAPS.get(normalized)
-    if exact:
-        return exact
-
-    if normalized.endswith("hard"):
-        return LEVEL_INTERACTABLE_INDEX_MAPS.get(normalized[:-4])
-
-    return None
-
-def _resolve_index_mapped_npc_name(npc_id, level_name, client_ent_id=None, story_only=False):
-    level_map = _get_level_index_map(level_name)
-    if not level_map:
-        return None, -1
-
-    min_known_idx = min(level_map)
-    max_known_idx = max(level_map)
-
-    base_candidates = []
-    absolute_idx = npc_id >> 16
-    base_candidates.append(absolute_idx)
+    add(abs_idx)
+    add(abs_idx % 256)
+    add(abs_idx % 186)
+    add(abs_idx - 256)
+    add((abs_idx - 256) % 186)
+    add((abs_idx - 127) % 186)
 
     if client_ent_id is not None:
         try:
-            client_idx = int(client_ent_id) >> 16
-            relative_idx = absolute_idx - client_idx
-            if relative_idx not in base_candidates:
-                base_candidates.insert(0, relative_idx)
+            client_abs_idx = int(client_ent_id) >> 16
         except Exception:
-            pass
+            client_abs_idx = 0
+        rel_idx = abs_idx - client_abs_idx
+        add(rel_idx)
+        add(rel_idx % 256)
+        add(rel_idx % 186)
+        add(rel_idx - 256)
+        add((rel_idx - 256) % 186)
 
-    seen_indices = set()
+    # tolerate off-by-one shifts seen on some maps
+    for base in list(candidates):
+        add(base - 1)
+        add(base + 1)
 
-    for base_idx in base_candidates:
-        for delta in (0, -1, 1):
-            start_idx = base_idx + delta
+    for idx in candidates:
+        npc = idx_map.get(idx)
+        if is_dialog_candidate(npc):
+            return dict(npc), idx
 
-            idx = start_idx
-            while idx >= min_known_idx:
-                if idx not in seen_indices:
-                    seen_indices.add(idx)
-                    name = level_map.get(idx)
-                    if name:
-                        if story_only:
-                            story_key = _canonical_story_npc_key(name)
-                            if story_key:
-                                return story_key, idx
-                        else:
-                            return name, idx
-                idx -= 186
+    # Last resort: choose nearest interactable template by modulo-256 distance.
+    # This keeps dialogue functional even when client NPC IDs are heavily remapped.
+    target_mod = abs_idx % 256
+    best = None
+    for idx, npc in idx_map.items():
+        if not isinstance(npc, dict):
+            continue
+        if not is_dialog_candidate(npc):
+            continue
+        char_name = _npc_character_name(npc)
+        imod = idx % 256
+        delta = abs(imod - target_mod)
+        delta = min(delta, 256 - delta)
+        score = (
+            delta,
+            1 if _norm_dialog_key(char_name).startswith("specialhalloweenstatue") else 0,
+        )
+        if best is None or score < best[0]:
+            best = (score, idx, npc)
 
-            idx = start_idx + 186
-            while idx <= max_known_idx:
-                if idx not in seen_indices:
-                    seen_indices.add(idx)
-                    name = level_map.get(idx)
-                    if name:
-                        if story_only:
-                            story_key = _canonical_story_npc_key(name)
-                            if story_key:
-                                return story_key, idx
-                        else:
-                            return name, idx
-                idx += 186
+    if best is not None:
+        _, idx, npc = best
+        return dict(npc), idx
 
-    return None, -1
+    return None, None
+
+
+def _resolve_special_statue_name_with_source(
+    npc_id,
+    client_ent_id=None,
+    npc=None,
+    level_name=None,
+    rel_base_abs=None,
+):
+    # 1) Strongest: explicit entity-id mapping.
+    mapped_name = SPECIAL_STATUE_BY_ID.get(npc_id)
+    if mapped_name:
+        return mapped_name, "by_id"
+
+    abs_idx = _npc_abs_idx(npc_id)
+
+    # 2) Session-calibrated relative base resolution.
+    if abs_idx is not None and rel_base_abs is not None:
+        level_rel_base_map = SPECIAL_STATUE_BY_REL_BASE_IDX.get(level_name, {})
+        mapped_name = level_rel_base_map.get(abs_idx - int(rel_base_abs))
+        if mapped_name:
+            return mapped_name, "by_rel_base"
+
+    # 3) Client-spawn remap resolver (player-relative index).
+    if abs_idx is not None and level_name in SPECIAL_STATUE_LEVELS and client_ent_id is not None:
+        try:
+            client_abs = int(client_ent_id) >> 16
+        except Exception:
+            client_abs = None
+        if client_abs is not None:
+            level_rel_map = SPECIAL_STATUE_BY_REL_IDX.get(level_name, {})
+            mapped_name = level_rel_map.get(abs_idx - client_abs)
+            if mapped_name:
+                return mapped_name, "by_rel_client"
+
+    # 4) Character-name fallback.
+    char_name_norm = _norm_dialog_key(_npc_character_name(npc))
+    mapped_name = SPECIAL_STATUE_BY_CHARACTER_NAME.get(char_name_norm)
+    if mapped_name:
+        return mapped_name, "by_character_name"
+
+    # 5) Absolute slot fallback.
+    level_abs_map = SWAMP_STATUE_BY_ABS_IDX.get(level_name, {})
+    if abs_idx is not None and level_abs_map:
+        mapped_name = level_abs_map.get(abs_idx)
+        if mapped_name:
+            return mapped_name, "by_abs_slot"
+
+    # 6) Prefix fallback (only when template name is verified).
+    if level_name not in SPECIAL_STATUE_LEVELS or not npc:
+        return None, None
+
+    npc_name_norm = _norm_dialog_key(_npc_display_name(npc))
+    if npc_name_norm != "halloweenstatues":
+        return None, None
+
+    prefix = (npc_id >> 16) & 0xFFFF
+    mapped_name = SPECIAL_STATUE_BY_PREFIX.get(prefix)
+    if mapped_name:
+        return mapped_name, "by_prefix"
+    return None, None
+
+
+def resolve_special_statue_name(
+    npc_id,
+    client_ent_id=None,
+    npc=None,
+    level_name=None,
+    rel_base_abs=None,
+):
+    mapped_name, _ = _resolve_special_statue_name_with_source(
+        npc_id,
+        client_ent_id=client_ent_id,
+        npc=npc,
+        level_name=level_name,
+        rel_base_abs=rel_base_abs,
+    )
+    return mapped_name
+
+
+def reset_dialogue_runtime_state(session, old_level=None, new_level=None):
+    """
+    Reset per-session and per-character NPC dialogue runtime caches.
+    Called on zone transfers so dialogue order does not bleed between zones.
+    """
+    # Per-session caches used by current/legacy dialogue flows.
+    for attr in (
+        "_npc_chat_history",
+        "_story_player_idx_by_level",
+        "_story_statue_id_cache",
+        "_npc_dialog_state",
+        "_custom_dialog_rotation_state",
+        "_regular_npc_dialog_state",
+        "_story_npc_dialog_state",
+        "_npc_rel_base_by_level",
+        "_dialogue_key_pin_by_level",
+    ):
+        cache = getattr(session, attr, None)
+        if isinstance(cache, dict):
+            cache.clear()
+        elif isinstance(cache, set):
+            cache.clear()
+        elif hasattr(session, attr):
+            try:
+                delattr(session, attr)
+            except Exception:
+                pass
+
+    # Character-scoped global caches used by older dialogue implementations.
+    char_id = getattr(session, "current_character", None)
+    if char_id:
+        for name in (
+            "GLOBAL_STORY_NPC_HISTORY",
+            "GLOBAL_STORY_NPC_PROGRESS",
+            "STORY_NPC_ID_REGISTRY",
+            "GLOBAL_REGULAR_NPC_STATE",
+        ):
+            store = globals().get(name)
+            if isinstance(store, dict):
+                store.pop(char_id, None)
+
+    print(
+        f"[{session.addr}] [DialogReset] old_level={old_level} -> new_level={new_level} "
+        f"(character={char_id})"
+    )
+
+
+def _pick_custom_bubble_text(session, level_name, dialogue_key, custom_entry):
+    texts = custom_entry.get("texts")
+    if isinstance(texts, list):
+        lines = [line for line in texts if isinstance(line, str) and line.strip()]
+        if not lines:
+            return ""
+
+        state = getattr(session, "_custom_dialog_rotation_state", None)
+        if not isinstance(state, dict):
+            state = {}
+            setattr(session, "_custom_dialog_rotation_state", state)
+
+        level_state = state.setdefault(level_name or "", {})
+        dkey = _norm_dialog_key(dialogue_key)
+        idx = int(level_state.get(dkey, 0)) % len(lines)
+        level_state[dkey] = idx + 1
+        return lines[idx]
+
+    text = custom_entry.get("text")
+    return text if isinstance(text, str) else ""
+
 
 def handle_dungeon_run_report(session, data):
     br = BitReader(data[4:])
@@ -1110,8 +770,6 @@ def handle_send_combat_stats(session, data):
     # Sync with player entity
     ent = session.entities.get(session.clientEntID)
     session.authoritative_max_hp = max_hp # Store on session for persistence across level loads
-
-    print(f"[HP Sync] Stats from client: melee={melee_damage}, magic={magic_damage}, max_hp={max_hp}, rev={stat_rev}")
     
     if ent:
         prev_max_hp = ent.get("max_hp", 0)
@@ -1124,14 +782,6 @@ def handle_send_combat_stats(session, data):
         else:
             # Ensure current HP doesn't exceed new max
             ent["hp"] = min(ent["hp"], max_hp)
-
-        session.authoritative_current_hp = int(ent.get("hp", max_hp))
-    else:
-        prev_hp = getattr(session, "authoritative_current_hp", None)
-        if prev_hp is None:
-            session.authoritative_current_hp = max_hp
-        else:
-            session.authoritative_current_hp = min(max(0, int(prev_hp)), max_hp)
 
 
 #TODO...
@@ -1158,64 +808,40 @@ def handle_pickup_lootdrop(session, data):
             print(f"[Loot] {char['name']} picked up {amount} Gold. Total now {char['gold']}.")
 
         if "health" in loot:
-            hp_gain = int(loot["health"])
+            hp_gain = loot["health"]
             # Update entity HP
             ent = session.entities.get(session.clientEntID)
             
             # Determine max HP: prefer session-based authoritative, fallback to entity data or 100
             max_hp = getattr(session, "authoritative_max_hp", None)
-            if max_hp is None and ent:
-                max_hp = ent.get("max_hp", None)
-            max_hp = int(max_hp) if max_hp is not None else 100
-            if max_hp <= 0:
-                max_hp = 100
-
-            current_hp = getattr(session, "authoritative_current_hp", None)
-            if current_hp is None:
-                if ent and "hp" in ent:
-                    current_hp = int(ent.get("hp", max_hp))
-                else:
-                    current_hp = max_hp
-            current_hp = min(max(0, int(current_hp)), max_hp)
-            session.authoritative_current_hp = current_hp
             
             if ent:
-                ent["max_hp"] = max_hp  # Keep entity in sync
-                ent["hp"] = current_hp
+                current_hp = ent.get("hp", 100)
                 
-            # Check if already at max HP
-            actual_gain = 0
-            if current_hp >= max_hp:
-                print(f"[Loot] {char['name']} picked up health globe but HP is full (HP: {current_hp}/{max_hp}).")
+                # If authoritative_max_hp not yet synced, use entity's stored max_hp
+                if max_hp is None:
+                    max_hp = ent.get("max_hp", 100)
+                    print(f"[Loot] {char['name']} picked up health globe (using entity max_hp={max_hp}).")
+                
+                ent["max_hp"] = max_hp  # Keep entity in sync
+                
+                # Check if already at max HP
+                if current_hp >= max_hp:
+                    print(f"[Loot] {char['name']} picked up health globe but HP is full (HP: {current_hp}/{max_hp}).")
+                    return # Don't consume or heal if full
 
-                # Client-side levels can drift by a few HP (client receives local damage first).
-                # Queue a short-lived delayed heal and request fresh HP report (0xF9 -> client sends 0xF6).
-                session.pending_orb_heal = {
-                    "amount": hp_gain,
-                    "expires_at": time.time() + 1.5,
-                }
-
-                bb_hp_req = BitBuffer()
-                bb_hp_req.write_method_6(0, Game.const_390)
-                hp_req_payload = bb_hp_req.to_bytes()
-                hp_req_packet = struct.pack(">HH", 0xF9, len(hp_req_payload)) + hp_req_payload
-                session.conn.sendall(hp_req_packet)
-            else:
                 # Always clamp to max HP
                 new_hp = min(max_hp, current_hp + hp_gain)
                 actual_gain = new_hp - current_hp
-                session.authoritative_current_hp = new_hp
-                if ent:
-                    ent["hp"] = new_hp
-
-                # Send HP update to client only for real gain
-                if actual_gain > 0:
-                    send_hp_update(session, session.clientEntID, actual_gain)
+                ent["hp"] = new_hp
+                
+                # Send HP update to client
+                send_hp_update(session, session.clientEntID, actual_gain)
                 print(f"[Loot] {char['name']} healed +{actual_gain} HP (Final: {new_hp}/{max_hp}).")
-            print(
-                f"[Loot] {char['name']} picked up health globe "
-                f"(orb={hp_gain}, applied={actual_gain}, hp={session.authoritative_current_hp}/{max_hp})."
-            )
+            else:
+                 # Fallback for just updating session text if entity is missing temporarily
+                 print(f"[Loot] {char['name']} picked up health globe but entity is missing. HP Sync required.")
+            print(f"[Loot] {char['name']} picked up health globe (+{hp_gain} HP).")
              
         if "gear" in loot:
             gear_id = loot["gear"]
@@ -1297,110 +923,139 @@ def handle_talk_to_npc(session, data):
 
     br = BitReader(data[4:])
     npc_id = br.read_method_9()
-    level_name = getattr(session, "current_level", None)
+    level_name = session.current_level
+    level_dialogues = CUSTOM_DIALOGUES.get(level_name, {})
+    rel_base_abs = _get_level_cached_rel_base(session, level_name)
 
+    # 1. Get NPC Object
     npc = session.entities.get(npc_id)
     if not npc:
-        # Fallback for client-spawned levels (NewbieRoad, etc.)
-        # where NPCs exist in static data but not in session.entities
-        npc = get_npc_props(session.current_level, npc_id)
+        from globals import get_npc_props
+        npc = get_npc_props(level_name, npc_id)
 
-    # Absolute lock for SwampRoadNorth Halloween ranking statues.
-    locked_story_key, locked_source = _resolve_locked_story_npc_key(
-        session,
+    pinned_key = _get_pinned_dialogue_key(session, level_name, npc_id)
+    if pinned_key:
+        pinned_norm = _norm_dialog_key(pinned_key)
+        if not any(_norm_dialog_key(k) == pinned_norm for k in level_dialogues):
+            _unpin_dialogue_key(session, level_name, npc_id)
+            pinned_key = None
+
+    # Try statue resolution before template fallback.
+    # This prevents statue IDs from being coerced into regular NPC templates.
+    statue_name, statue_source = _resolve_special_statue_name_with_source(
         npc_id,
-        level_name,
+        session.clientEntID,
         npc=npc,
-        client_ent_id=getattr(session, "clientEntID", None),
+        level_name=level_name,
+        rel_base_abs=rel_base_abs,
     )
-    if locked_story_key:
-        _send_story_npc_dialog(session, npc_id, locked_story_key, locked_source)
-        return
 
-    # Fallback for client-side static NPCs (baked into Flash SWF)
+    used_template_fallback = False
     if not npc:
-        if _is_story_npc_level(level_name):
-            base_idx = npc_id >> 16
-            print(
-                f"[{session.addr}] [PKT0x7A] STORY NPC resolve miss in {level_name}: "
-                f"npc_id={npc_id}, base_idx={base_idx}, mod186={base_idx % 186}"
-            )
-
-        mapped_name, _ = _resolve_index_mapped_npc_name(
-            npc_id,
-            level_name,
-            client_ent_id=getattr(session, "clientEntID", None),
-        )
-        if mapped_name:
-            story_key = _canonical_story_npc_key(mapped_name)
-            if story_key:
-                _send_story_npc_dialog(session, npc_id, story_key, "INDEX-FALLBACK")
-                return
-            npc_key = _resolve_regular_npc_chat_key(mapped_name, npc_id=npc_id)
-            mapped_lines = _build_npc_dialog_pool(npc_key, mapped_name)
-            _send_regular_npc_dialog(
-                session,
-                npc_id,
-                npc_key,
-                mapped_lines,
-                "INDEX-FALLBACK",
-                raw_name=mapped_name,
-            )
-            return
-
-        if _is_story_npc_level(level_name):
-            # Hard guarantee: story statues in SwampRoadNorth should never fall back to generic unknown chat.
-            guessed_story_key, _ = _guess_story_key_nearest(
-                npc_id,
+        if not statue_name and not pinned_key:
+            fallback_npc, matched_idx = _resolve_npc_template_from_client_id(
                 level_name,
-                baseline_player_idx=_get_cached_story_player_idx(session, level_name),
+                npc_id,
+                client_ent_id=session.clientEntID,
             )
-            if guessed_story_key:
-                _cache_story_statue_id(session, level_name, npc_id, guessed_story_key)
-                _send_story_npc_dialog(session, npc_id, guessed_story_key, "LOCKED-GUESS")
-            else:
+            if fallback_npc:
+                used_template_fallback = True
+                npc = fallback_npc
                 print(
-                    f"[{session.addr}] [PKT0x7A] STORY NPC unresolved in {level_name}: "
-                    f"npc_id={npc_id} (generic fallback blocked)"
+                    f"[{session.addr}] [PKT0x7A] NPC template fallback: "
+                    f"npc_id={npc_id}, abs_idx={npc_id >> 16}, matched_idx={matched_idx}, "
+                    f"level={level_name}"
                 )
-            return
+            # Retry statue resolution with any recovered template data.
+            statue_name, statue_source = _resolve_special_statue_name_with_source(
+                npc_id,
+                session.clientEntID,
+                npc=npc,
+                level_name=level_name,
+                rel_base_abs=rel_base_abs,
+            )
 
-        unknown_key = f"unknownnpc{npc_id}"
-        unknown_lines = _build_npc_dialog_pool(unknown_key, "Wanderer")
-        _send_regular_npc_dialog(
-            session,
+    # 3. Determine Dialogue Key
+    if statue_name and used_template_fallback and statue_source not in ("by_id", "by_rel_base", "by_rel_client"):
+        statue_source = "by_fallback"
+
+    dialogue_key = pinned_key or statue_name
+    dialogue_source = "by_pin" if pinned_key else statue_source
+
+    if not dialogue_key:
+        dialogue_key = resolve_swamp_regular_npc_name(
+            level_name,
             npc_id,
-            unknown_key,
-            unknown_lines,
-            "UNKNOWN",
-            raw_name="Wanderer",
+            client_ent_id=session.clientEntID,
+            rel_base_abs=rel_base_abs,
         )
+        if dialogue_key:
+            dialogue_source = "regular_map"
+
+    if not dialogue_key and npc:
+        # Prio: character_name > name > entType
+        dialogue_key = _npc_character_name(npc) or _npc_display_name(npc)
+        if dialogue_key:
+            dialogue_source = "npc_template"
+
+    # 4. Check Custom Dialogues
+    if dialogue_key:
+        # First reliable match seeds level-relative base so remapped IDs stay stable.
+        rel_base_abs = _maybe_seed_level_rel_base(session, level_name, npc_id, dialogue_key) or rel_base_abs
+
+        custom_entry = level_dialogues.get(dialogue_key)
+        resolved_dialogue_key = dialogue_key
+        if not custom_entry:
+            target_norm = _norm_dialog_key(dialogue_key)
+            for key, entry in level_dialogues.items():
+                if _norm_dialog_key(key) == target_norm:
+                    custom_entry = entry
+                    resolved_dialogue_key = key
+                    break
+
+        if custom_entry:
+            _pin_dialogue_key(session, level_name, npc_id, resolved_dialogue_key)
+            if statue_name:
+                source = dialogue_source or "unknown"
+                print(
+                    f"[{session.addr}] [PKT0x7A] Special statue resolve: "
+                    f"npc_id={npc_id}, key={resolved_dialogue_key}, source={source}, level={level_name}"
+                )
+
+            dtype = custom_entry.get("type", "bubble")
+            text = _pick_custom_bubble_text(
+                session,
+                level_name,
+                resolved_dialogue_key,
+                custom_entry,
+            )
+            did = custom_entry.get("dialogue_id", 0)
+            mid = custom_entry.get("mission_id", 0)
+            
+            if dtype == "skit":
+                pkt = build_start_skit_packet(npc_id, did, mid)
+                session.conn.sendall(pkt)
+                print(f"[{session.addr}] [CustomDialog] {resolved_dialogue_key} -> Skit (0x7B)")
+                return
+            elif dtype == "bubble":
+                if text:
+                    send_npc_dialog(session, npc_id, text)
+                    print(f"[{session.addr}] [CustomDialog] {resolved_dialogue_key} -> Bubble: {text}")
+                    return
+
+    if not npc:
+        print(f"[{session.addr}] [PKT0x7A] Unknown NPC ID {npc_id}. Available: {list(session.entities.keys())}")
         return
 
     # NPC internal type name:
     # This is the ONLY correct name to compare missions with.
-    ent_type = (
-        npc.get("character_name")
-        or (npc.get("cue_data") or {}).get("character_name")
-        or npc.get("entType")
-        or npc.get("name")
-    )
+    ent_type = _npc_character_name(npc) or npc.get("entType") or npc.get("name")
 
     # Normalize
     def norm(x):
-        return _norm_npc_key(x)
+        return (x or "").replace(" ", "").replace("_", "").lower()
 
     npc_type_norm = norm(ent_type)
-    story_key = None
-    for candidate in _derive_npc_lookup_keys(npc_type_norm):
-        canonical = _canonical_story_npc_key(candidate)
-        if canonical:
-            story_key = canonical
-            break
-
-    if story_key:
-        _send_story_npc_dialog(session, npc_id, story_key, "ENTITY")
-        return
 
     # Default values
     dialogue_id = 0
@@ -1426,12 +1081,13 @@ def handle_talk_to_npc(session, data):
         ret     = norm(mextra.get("ReturnName"))
 
         # Normalize them BEFORE matching (auto-map via character_name)
+        npc_character_name = _npc_character_name(npc)
         if contact and contact != npc_type_norm:
             # Allow character_name to solve mismatches
-            if norm(mextra.get("ContactName")) == norm(npc.get("character_name")):
+            if norm(mextra.get("ContactName")) == norm(npc_character_name):
                 contact = npc_type_norm
         if ret and ret != npc_type_norm:
-            if norm(mextra.get("ReturnName")) == norm(npc.get("character_name")):
+            if norm(mextra.get("ReturnName")) == norm(npc_character_name):
                 ret = npc_type_norm
 
         # Mission state
@@ -1465,18 +1121,11 @@ def handle_talk_to_npc(session, data):
 
     # Fallback: Bubble Chat if no mission dialogue is triggered
     if dialogue_id == 0:
-        npc_key = _resolve_regular_npc_chat_key(ent_type, npc_id=npc_id)
-        all_lines = _build_npc_dialog_pool(npc_key, ent_type)
-
-        _send_regular_npc_dialog(
-            session,
-            npc_id,
-            npc_key,
-            all_lines,
-            "BUBBLE",
-            raw_name=ent_type,
-        )
-        return
+        if npc_type_norm in NPC_CHATS:
+            text = random.choice(NPC_CHATS[npc_type_norm])
+            send_npc_dialog(session, npc_id, text)
+            print(f"[{session.addr}] [PKT0x7A] Bubble Chat {ent_type}: \"{text}\"")
+            return
 
     pkt = build_start_skit_packet(npc_id, dialogue_id, mission_id)
     session.conn.sendall(pkt)
@@ -1488,11 +1137,10 @@ def handle_talk_to_npc(session, data):
 
 
 def handle_lockbox_reward(session, data):
-    _ = data[4:]
+    _=data[4:]
     CAT_BITS = 3
     ID_BITS = 6
     PACK_ID = 1
-    TROVE_LOCKBOX_ID = 1
     
     # All legendary dyes (rarity "L") from Game.swz.txt - using DyeName format (CamelCase)
     # Client looks up dyes by DyeName, not DisplayName
@@ -1576,35 +1224,6 @@ def handle_lockbox_reward(session, data):
     char = session.current_char_dict
     if not char:
         return
-
-    # Consume one treasure trove + one key on server side.
-    # Client updates these locally too, but we must persist to disk to prevent reset on relog.
-    lockboxes = char.setdefault("lockboxes", [])
-    trove_entry = None
-    for box in lockboxes:
-        if int(box.get("lockboxID", 0)) == TROVE_LOCKBOX_ID:
-            trove_entry = box
-            break
-
-    current_trove_count = int(trove_entry.get("count", 0)) if trove_entry else 0
-    if current_trove_count <= 0:
-        print(f"[Lockbox] {char.get('name', 'Unknown')} has no treasure troves to open")
-        return
-
-    current_keys = int(char.get("DragonKeys", 0))
-    if current_keys <= 0:
-        print(f"[Lockbox] {char.get('name', 'Unknown')} has no Dragon Keys to open a trove")
-        return
-
-    trove_entry["count"] = current_trove_count - 1
-    if trove_entry["count"] <= 0:
-        lockboxes.remove(trove_entry)
-
-    char["DragonKeys"] = current_keys - 1
-    print(
-        f"[Lockbox] Consumed 1 trove + 1 key for {char.get('name', 'Unknown')} "
-        f"(troves: {current_trove_count - 1}, keys: {char['DragonKeys']})"
-    )
     
     player_class = char.get("class", "").lower()
     
@@ -1759,7 +1378,7 @@ def handle_lockbox_reward(session, data):
     print(f"Lockbox reward: idx={idx}, name={name}, type={reward_type}")
 
     
-    save_needed = True
+    save_needed = False
     
     
     # ALWAYS grant Royal Sigils when opening a lockbox (50-150 sigils)
@@ -2127,70 +1746,48 @@ def handle_buy_lockbox_keys(session, data):
 
 
 def handle_hp_increase_notice(session, data):
-    br = BitReader(data[4:])
-    max_hp_delta = int(br.read_method_24())
-
-    level = int((session.current_char_dict or {}).get("level", 1) or 1)
-    level = max(1, min(level, len(Entity.PLAYER_HITPOINTS) - 1))
-    fallback_max = int(Entity.PLAYER_HITPOINTS[level])
-
-    current_max = int(getattr(session, "authoritative_max_hp", fallback_max) or fallback_max)
-    new_max = max(1, current_max + max_hp_delta)
-    session.authoritative_max_hp = new_max
-
-    ent = session.entities.get(session.clientEntID) if session.clientEntID is not None else None
-    if ent is not None:
-        ent["max_hp"] = new_max
-        ent_current = int(ent.get("hp", new_max) or new_max)
-        ent["hp"] = min(max(0, ent_current), new_max)
-
-    current_hp = int(getattr(session, "authoritative_current_hp", new_max) or new_max)
-    session.authoritative_current_hp = min(max(0, current_hp), new_max)
+       pass
 
 
 def handle_client_hp_report(session, data):
     br = BitReader(data[4:])
-    client_curr_hp = int(br.read_method_24())
 
-    # Client also sends a small reason/source field + a bool flag; consume to keep parser aligned.
-    _ = br.read_method_20(Game.const_390)
-    _ = br.read_method_15()
+    try:
+        client_curr_hp = int(br.read_method_24())
+    except Exception as ex:
+        print(f"[{session.addr}] [HP] Failed to parse client HP report: {ex}")
+        return
 
-    level = int((session.current_char_dict or {}).get("level", 1) or 1)
-    level = max(1, min(level, len(Entity.PLAYER_HITPOINTS) - 1))
-    fallback_max = int(Entity.PLAYER_HITPOINTS[level])
-    max_hp = int(getattr(session, "authoritative_max_hp", fallback_max) or fallback_max)
-    if max_hp <= 0:
-        max_hp = fallback_max
-        session.authoritative_max_hp = max_hp
-
-    synced_hp = min(max(0, client_curr_hp), max_hp)
-    session.authoritative_current_hp = synced_hp
-    session.last_client_hp_report_ts = time.time()
+    # Client packet may include extra sync fields (reason + flag).
+    # Read them only if they exist to stay tolerant to minor format drift.
+    try:
+        if br.remaining_bits() >= Game.const_390:
+            _ = br.read_method_20(Game.const_390)
+        if br.remaining_bits() >= 1:
+            _ = br.read_method_15()
+    except Exception:
+        pass
 
     ent = session.entities.get(session.clientEntID) if session.clientEntID is not None else None
+
+    max_hp = getattr(session, "authoritative_max_hp", None)
+    if max_hp is None:
+        max_hp = ent.get("max_hp") if ent else None
+    try:
+        max_hp = int(max_hp)
+    except Exception:
+        max_hp = 100
+    if max_hp <= 0:
+        max_hp = 100
+
+    synced_hp = max(0, min(client_curr_hp, max_hp))
+    session.authoritative_max_hp = max_hp
+    session.authoritative_current_hp = int(synced_hp)
+    session.last_client_hp_report_ts = time.time()
+
     if ent is not None:
         ent["max_hp"] = max_hp
-        ent["hp"] = synced_hp
-
-    pending_orb_heal = getattr(session, "pending_orb_heal", None)
-    if pending_orb_heal:
-        expires_at = float(pending_orb_heal.get("expires_at", 0.0) or 0.0)
-        amount = int(pending_orb_heal.get("amount", 0) or 0)
-        session.pending_orb_heal = None
-
-        if amount > 0 and time.time() <= expires_at and synced_hp < max_hp:
-            apply_gain = min(max_hp - synced_hp, amount)
-            if apply_gain > 0:
-                new_hp = synced_hp + apply_gain
-                session.authoritative_current_hp = new_hp
-                if ent is not None:
-                    ent["hp"] = new_hp
-                send_hp_update(session, session.clientEntID, apply_gain)
-                print(
-                    f"[HP DriftFix] Applied delayed orb heal +{apply_gain} "
-                    f"after client HP report ({new_hp}/{max_hp})."
-                )
+        ent["hp"] = int(synced_hp)
 
 
 #TODO...

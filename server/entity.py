@@ -1,8 +1,6 @@
 import json
 import os
-import re
 import struct
-import threading
 import time
 
 from typing import Dict, Any
@@ -10,43 +8,6 @@ from BitBuffer import BitBuffer
 from bitreader import BitReader
 from constants import Entity, class_7, class_20, class_3, Game, LinkUpdater, EntType, GearType, class_64, class_21, class_118, method_277
 from globals import GS, init_dungeon_run
-
-
-def _refresh_crafttown_buildings_on_spawn(session):
-    from WorldEnter import send_building_update
-
-    def _send_once(delay_sec: float):
-        def _worker():
-            if delay_sec > 0:
-                time.sleep(delay_sec)
-            if not getattr(session, "running", False):
-                return
-            if getattr(session, "current_level", None) != "CraftTown":
-                return
-            latest_char = getattr(session, "current_char_dict", None) or {}
-            send_building_update(session, latest_char)
-
-        threading.Thread(target=_worker, daemon=True).start()
-
-    # Keep a short retry window to cover delayed UI/asset readiness.
-    for delay in (0.0, 1.2, 2.8):
-        _send_once(delay)
-
-def _norm_identity_name(value: str) -> str:
-    return re.sub(r"[^a-z0-9]+", "", str(value or "").strip().lower())
-
-def _request_client_combat_stats_sync(session):
-    if not session or not getattr(session, "conn", None):
-        return
-    bb = BitBuffer()
-    bb.write_method_6(0, Game.const_794)
-    bb.write_method_4(0)
-    payload = bb.to_bytes()
-    packet = struct.pack(">HH", 0xFB, len(payload)) + payload
-    try:
-        session.conn.sendall(packet)
-    except OSError:
-        return
 
 """
 Hints NPCs data 
@@ -135,14 +96,13 @@ entState :
     }
 """
 def load_npc_data_for_level(level_name: str) -> list:
-    json_path = os.path.join("world_npcs", f"{level_name}.json")
+    base_dir = os.path.dirname(os.path.abspath(__file__))
+    json_path = os.path.join(base_dir, "world_npcs", f"{level_name}.json")
     try:
-        with open(json_path, 'r') as file:
+        with open(json_path, 'r', encoding='utf-8') as file:
             data = json.load(file)
 
-        # Filter out hostile enemies (team 2) globally.
-        # This removes all server-spawned enemies, forcing the client to use its own cue spawns.
-        data = [npc for npc in data if npc.get("team") != 2]
+        # data = [npc for npc in data if npc.get("team") != 2]
 
         return data
     except (FileNotFoundError, json.JSONDecodeError) as e:
@@ -199,9 +159,14 @@ def Send_Entity_Data(entity: Dict[str, Any]) -> bytes:
     bb.write_method_6(entity.get('team', 0), Entity.TEAM_BITS)
 
     # ── Player OR NPC branch ──
-    if entity.get("is_player", False):
-        bb.write_method_6(1, 1)
+    # ── Player OR NPC branch ──
+    is_player = entity.get("is_player", False)
+    bb.write_method_6(1 if is_player else 0, 1)
+    
+    # Render Depth Offset (Y-Offset) is common for both
+    bb.write_method_739(entity.get("render_depth_offset", 0))
 
+    if is_player:
         timing_flag = entity.get("idle_reset", False)
         bb.write_method_6(1 if timing_flag else 0, 1)
 
@@ -228,24 +193,23 @@ def Send_Entity_Data(entity: Dict[str, Any]) -> bytes:
                     bb.debug_log.append(
                         f"ability_{i + 1}_abilityID={ability.get('abilityID', 0)}, rank={ability.get('rank', 0)}")
     else:
-        bb.write_method_6(0, 1)
-        bb.write_method_6(1 if entity.get("untargetable", False) else 0, 1)
-        bb.write_method_739(entity.get("render_depth_offset", 0))
-
-        # used to set the current entity's moving speed if he has any
-        speed = entity.get("behavior_speed", 0)
-        if speed > 0:
-            bb.write_method_6(1, 1)
-            bb.write_method_4(int(speed * LinkUpdater.VELOCITY_INFLATE))
-        else:
-            bb.write_method_6(0, 1)
+        # NPC specific data - currently empty in 0x08 structure
+        # untargetable and speed were removed to match client expectation
+        pass
 
     cue = entity.get("cue_data", {})
-    for key in ("character_name", "DramaAnim", "SleepAnim"):
-        val = cue.get(key, "")
-        bb.write_method_6(1 if val else 0, 1)
-        if val:
-            bb.write_method_13(val)
+    # Determine if we have any cue data to send
+    has_cue = any(cue.get(key) for key in ("character_name", "DramaAnim", "SleepAnim"))
+    
+    # Write master flag
+    bb.write_method_6(1 if has_cue else 0, 1)
+    
+    if has_cue:
+        for key in ("character_name", "DramaAnim", "SleepAnim"):
+            val = cue.get(key, "")
+            bb.write_method_6(1 if val else 0, 1)
+            if val:
+                bb.write_method_13(val)
 
     summoner_id = entity.get("summonerId", 0)
     if summoner_id:
@@ -268,9 +232,6 @@ def Send_Entity_Data(entity: Dict[str, Any]) -> bytes:
 
     bb.write_method_6(entity.get("entState", 0), Entity.const_316)
     bb.write_method_6(1 if entity.get("facing_left", False) else 0, 1)
-    
-    # Send noJumpAttack flag for monsters to prevent jumping during attacks
-    bb.write_method_6(1 if entity.get("noJumpAttack", False) else 0, 1)
     
     if entity.get('is_player', False):
 
@@ -405,35 +366,37 @@ def build_talent_slots(char: dict) -> list:
 
 def send_existing_entities_to_joiner(joiner):
     """
-    Send spawn packets (Send_Entity_Data) ONLY for players in the same level
-    to the joining player.
-    NPCs are skipped and should be spawned separately by the level loader.
+    Send spawn packets (Send_Entity_Data) for ALL existing entities (players and NPCs)
+    in the same level to the joining player.
     """
-    for other in GS.all_sessions:
-        if other is joiner:
+    level_entities = GS.level_entities.get(joiner.current_level, {})
+    
+    for eid, ent_node in level_entities.items():
+        # Skip the joiner themselves
+        if joiner.clientEntID == eid:
             continue
-        if (
-            getattr(other, "user_id", None) == getattr(joiner, "user_id", None)
-            and getattr(other, "current_character", None) == getattr(joiner, "current_character", None)
-        ):
-            continue
-        if not other.player_spawned or other.current_level != joiner.current_level:
+            
+        props = ent_node.get("props")
+        if not props:
             continue
 
-        # Only send the entity that belongs to the player's character
-        if other.clientEntID and other.clientEntID in other.entities:
-            eprops = other.entities[other.clientEntID]
-
-            char = next((c for c in other.char_list if c.get("name") == other.current_character), None)
-            ent_dict = build_entity_dict(other.clientEntID, char, eprops)
-
-            try:
-                pkt = Send_Entity_Data(ent_dict)
-                framed = struct.pack(">HH", 0x0F, len(pkt)) + pkt
-                joiner.conn.sendall(framed)
-                #print(f"[JOIN] Sent player {ent_dict['name']} (eid={other.clientEntID}) → {joiner.addr}")
-            except Exception as ex:
-                print(f"[JOIN] Error sending player {ent_dict['name']} to {joiner.addr}: {ex}")
+        # If it's a player, we might need to find their character data for full gear sync
+        char = None
+        if ent_node.get("kind") == "player":
+            owner_session = ent_node.get("session")
+            if owner_session:
+                char = next((c for c in owner_session.char_list if c.get("name") == owner_session.current_character), None)
+        
+        ent_dict = build_entity_dict(eid, char, props)
+        
+        try:
+            flat_ent = normalize_entity_for_send(ent_dict)
+            pkt = Send_Entity_Data(flat_ent)
+            framed = struct.pack(">HH", 0x0F, len(pkt)) + pkt
+            joiner.conn.sendall(framed)
+            # print(f"[JOIN] Sent existing entity {ent_dict['name']} (eid={eid}) → {joiner.addr}")
+        except Exception as ex:
+            print(f"[JOIN] Error sending existing entity {props.get('name')} to {joiner.addr}: {ex}")
 
 def handle_entity_full_update(session, data):
     """
@@ -482,65 +445,22 @@ def handle_entity_full_update(session, data):
     b_dropping = bool(br.read_method_15())
     b_backpedal = bool(br.read_method_15())
 
-    # Track client's actual in-world entity ID (not transfer token).
-    # Normalize names to survive case/format differences after transitions.
-    ent_name_norm = _norm_identity_name(ent_name)
-    current_name_norm = _norm_identity_name(getattr(session, "current_character", None))
-    is_self_packet = bool(is_player and current_name_norm and ent_name_norm == current_name_norm)
-
-    should_update_client_eid = False
-    if is_player:
-        if session.clientEntID is None:
-            should_update_client_eid = is_self_packet or not current_name_norm
-        elif is_self_packet and session.clientEntID != entity_id:
-            should_update_client_eid = True
-
-    if should_update_client_eid and session.clientEntID != entity_id:
-        old_client_ent_id = session.clientEntID
-        session.clientEntID = entity_id
-        if old_client_ent_id is None:
-            print(f"[{session.addr}] [PKT08] Learned clientEntID = {entity_id}")
-        else:
-            print(
-                f"[{session.addr}] [PKT08] Updated stale clientEntID: "
-                f"{old_client_ent_id} -> {entity_id}"
-            )
-
-        if getattr(session, "current_level", None):
-            lvl_cache = getattr(session, "_story_player_idx_by_level", None)
-            if not isinstance(lvl_cache, dict):
-                lvl_cache = {}
-                session._story_player_idx_by_level = lvl_cache
-            lvl_cache[str(session.current_level).strip().lower()] = (entity_id >> 16)
-
-        if session.current_level == "CraftTown" and getattr(session, "crafttown_building_refresh_pending", False):
-            _refresh_crafttown_buildings_on_spawn(session)
-            session.crafttown_building_refresh_pending = False
     # Track client's actual in-world entity ID (not transfer token)
     if is_player and (ent_name == session.current_character or session.clientEntID is None):
         if session.clientEntID != entity_id:
             session.clientEntID = entity_id
-
-            level = int((session.current_char_dict or {}).get("level", 1) or 1)
-            level = max(1, min(level, len(Entity.PLAYER_HITPOINTS) - 1))
-            fallback_max_hp = int(Entity.PLAYER_HITPOINTS[level])
-
-            current_max_hp = int(getattr(session, "authoritative_max_hp", 0) or 0)
-            if current_max_hp <= 0 or current_max_hp <= 100:
-                session.authoritative_max_hp = fallback_max_hp
-                current_max_hp = fallback_max_hp
-
-            current_hp = getattr(session, "authoritative_current_hp", None)
-            if current_hp is None:
-                session.authoritative_current_hp = current_max_hp
-            else:
-                session.authoritative_current_hp = min(max(0, int(current_hp)), current_max_hp)
-
             print(f"[{session.addr}] [PKT08] Learned clientEntID = {entity_id}")
-            _request_client_combat_stats_sync(session)
-            if session.current_level == "CraftTown" and getattr(session, "crafttown_building_refresh_pending", False):
-                _refresh_crafttown_buildings_on_spawn(session)
-                session.crafttown_building_refresh_pending = False
+        
+    # Mark that the client is capable of spawning its own entities
+    # This prevents the server fallback from triggering and causing double spawns.
+    if not is_player or (session.clientEntID == entity_id):
+        if not getattr(session, "client_spawn_confirmed", False):
+            session.client_spawn_confirmed = True
+            # print(f"[{session.addr}] Client spawn confirmed via entity {entity_id}")
+            
+        # Also mark the level as client-spawned globally to stop fallbacks for others
+        if not is_player:
+            GS.level_spawn_confirmed.add(session.current_level)
 
     # Build props
     props = {
@@ -586,22 +506,14 @@ def handle_entity_full_update(session, data):
                 send_room_boss_info(session, entity_id, ent_name)
 
     session.entities[entity_id] = props
-
-    if entity_id == session.clientEntID:
-        max_hp = int(getattr(session, "authoritative_max_hp", 0) or 0)
-        if max_hp > 0:
-            props["max_hp"] = max_hp
-            props["hp"] = int(getattr(session, "authoritative_current_hp", max_hp) or max_hp)
-
     level = session.current_level
     level_map = GS.level_entities.setdefault(level, {})
 
     existing_entry = level_map.get(entity_id, {}) if isinstance(level_map.get(entity_id), dict) else {}
-    is_player_name_match = bool(current_name_norm and ent_name_norm == current_name_norm)
     controlled_player = (
         is_player
         or (session.clientEntID is not None and entity_id == session.clientEntID)
-        or is_player_name_match
+        or (session.current_character and ent_name == session.current_character)
     )
     owner_session = session if controlled_player else existing_entry.get("session")
 
