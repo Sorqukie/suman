@@ -48,6 +48,13 @@ def _is_dungeon_level_for_runtime(level_name: str) -> bool:
     return level_config[3] and level_name != "CraftTown"
 
 def _spawn_server_level_npcs_for_session(session, force_reload: bool):
+    """Load NPC data into level_entities and set up dungeon tracking.
+
+    The actual 0x0F entity-spawn packets are NOT sent here because the
+    client may not have finished loading the level SWZ data yet.
+    Instead, packets are deferred until the client's first 0x08 update,
+    which triggers ``send_existing_entities_to_joiner`` in entity.py.
+    """
     ensure_level_npcs(session.current_level, force_reload=force_reload)
 
     if _is_dungeon_level_for_runtime(session.current_level):
@@ -65,19 +72,13 @@ def _spawn_server_level_npcs_for_session(session, force_reload: bool):
         send_quest_progress(session, percent)
         print(f"[DEBUG] Dungeon Spawn: Level={session.current_level} Kills={kills} Total={total} Percent={percent}%")
 
+    # Register NPC IDs on the session so the AI can track them,
+    # but skip sending 0x0F packets (handled by send_existing_entities_to_joiner).
     level_map = GS.level_entities.get(session.current_level, {})
-    npcs = [
-        ent["props"]
-        for ent in level_map.values()
-        if ent["kind"] == "npc"
-    ]
-    for npc in npcs:
-        flat_npc = normalize_entity_for_send(npc)
-        payload = Send_Entity_Data(flat_npc)
-        session.conn.sendall(
-            struct.pack(">HH", 0x0F, len(payload)) + payload
-        )
-        session.entities[npc["id"]] = npc
+    for ent in level_map.values():
+        if ent["kind"] == "npc":
+            session.entities[ent["props"]["id"]] = ent["props"]
+    print(f"[Login] NPC data loaded for {session.current_level}; 0x0F packets deferred until client is ready.")
 
 def _start_client_spawn_fallback(session, force_reload: bool):
     level_name = session.current_level
@@ -93,6 +94,18 @@ def _start_client_spawn_fallback(session, force_reload: bool):
 
         print(f"[Login] No client NPC spawn packets detected for {level_name}; falling back to server NPC spawns.")
         _spawn_server_level_npcs_for_session(session, force_reload=force_reload)
+
+        # The client is definitely loaded after the delay, so send 0x0F packets now.
+        level_map = GS.level_entities.get(level_name, {})
+        for ent in level_map.values():
+            if ent["kind"] == "npc":
+                npc = ent["props"]
+                flat_npc = normalize_entity_for_send(npc)
+                payload = Send_Entity_Data(flat_npc)
+                session.conn.sendall(
+                    struct.pack(">HH", 0x0F, len(payload)) + payload
+                )
+
         if AI_ENABLED:
             ensure_ai_loop(level_name, run_ai_loop)
 
@@ -387,6 +400,12 @@ def handle_gameserver_login(session, data):
     session.current_character = char["name"]
     session.current_char_dict = char
     session.current_level     = target_level
+    # Ensure custom NPC dialogue rotation restarts on fresh world enter.
+    try:
+        from Commands import reset_dialogue_runtime_state
+        reset_dialogue_runtime_state(session, old_level=previous_level, new_level=target_level)
+    except Exception as ex:
+        print(f"[{session.addr}] [DialogReset] skipped during world login: {ex}")
 
     _purge_same_character_ghosts(session, session.user_id, session.current_character)
 
@@ -493,17 +512,8 @@ def handle_gameserver_login(session, data):
     else:
         _spawn_server_level_npcs_for_session(session, force_reload=is_dungeon)
 
-    # Initial Room Event Start for tutorial levels to trigger client-side scripts
+    # Defer TutorialDungeon room events until the client is ready.
+    # Sending them now would crash the client because LoadedData is not yet initialised.
     if session.current_level == "TutorialDungeon":
-        # TutorialDungeon: send room event 0 + Pecky parrot dialog
-        send_room_event_start(session, 0, True)
-        send_npc_dialog(session, 384606, "Squawk! Goblins! Goblins everywhere! Help Pecky!")
-        print(f"[{session.addr}] Sent Room Event Start (0) + Pecky Chat for TutorialDungeon")
-    elif session.current_level == "TutorialBoat":
-        # TutorialBoat: ONLY send room event 0.
-        # The SWF cue system (a_Room_TutorialBoat_R01) handles ALL dialogue,
-        # wave spawning, goblin boarding animations, and Kraken cinematics internally
-        # via Script_TheStorm, Script_BeAlert, etc. Do NOT send any extra NPC dialog
-        # packets — the SWF's parrot & captain dialogue are scripted in the cue system.
-        send_room_event_start(session, 0, True)
-        print(f"[{session.addr}] Sent Room Event Start (0 only) for TutorialBoat")
+        session.deferred_tutorial_events = True
+        print(f"[{session.addr}] TutorialDungeon events deferred until client is ready.")

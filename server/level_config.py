@@ -9,7 +9,7 @@ from bitreader import BitReader
 from constants import door, class_119, Entity, _load_json
 from globals import send_admin_chat, handle_entity_destroy_server, all_sessions, GS, PORTS, HOST
 
-DATA_DIR = "data"
+DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
 
 _raw_level_config = _load_json(os.path.join(DATA_DIR, "level_config.json"), {})
 _door_list        = _load_json(os.path.join(DATA_DIR, "door_map.json"), [])
@@ -316,21 +316,14 @@ def handle_level_transfer_request(session, data):
     has_old_coord = (old_x is not None and old_y is not None)
 
     # Remove old player entity if present
-    old_client_ent_id = session.clientEntID
-    if old_client_ent_id in session.entities:
-        del session.entities[old_client_ent_id]
-        print(f"[{session.addr}] Removed entity {old_client_ent_id} from level {old_level}")
-        handle_entity_destroy_server(session, old_client_ent_id, all_sessions)
-
-    # Prevent stale player-relative NPC resolving after zone changes.
-    session.clientEntID = None
-    for attr_name in ("_story_player_idx_by_level", "_story_statue_id_cache"):
-        cache = getattr(session, attr_name, None)
-        if isinstance(cache, dict):
-            cache.clear()
-
+    if session.clientEntID in session.entities:
+        del session.entities[session.clientEntID]
+        print(f"[{session.addr}] Removed entity {session.clientEntID} from level {old_level}")
+        handle_entity_destroy_server(session, session.clientEntID, all_sessions)
     # Prepare for upcoming level transition
     session.player_spawned = False
+    # Drop stale player entity ID so client-relative NPC remaps are recalibrated after transfer.
+    session.clientEntID = None
 
     # Ensure we know user_id
     if not session.user_id:
@@ -352,6 +345,14 @@ def handle_level_transfer_request(session, data):
     # Resolve mission/special door overrides
     target_level = resolve_special_mission_doors(session, char, old_level, target_level)
 
+    # Reset NPC/story dialogue runtime state on every transfer prep.
+    # This guarantees dialogue rotation starts from line 1 after each re-entry.
+    try:
+        from Commands import reset_dialogue_runtime_state
+        reset_dialogue_runtime_state(session, old_level=old_level, new_level=target_level)
+    except Exception as ex:
+        print(f"[{session.addr}] [DialogReset] skipped due to error: {ex}")
+
     # Compute spawn coordinates for the NEW level (but don't spawn yet)
     new_x, new_y, new_has_coord = get_spawn_coordinates(char, old_level, target_level)
 
@@ -370,7 +371,6 @@ def handle_level_transfer_request(session, data):
     # Create a fresh transfer token for the new world
     new_token = session.ensure_token(char, target_level=target_level, previous_level=old_level)
     GS.pending_world[new_token] = (char, target_level, old_level)
-    GS.pending_extended[new_token] = False
 
     # Build and send ENTER_WORLD packet
     if target_level not in LEVEL_CONFIG:
