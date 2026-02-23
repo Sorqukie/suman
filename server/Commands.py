@@ -8,7 +8,7 @@ from bitreader import BitReader
 from constants import GearType, class_3, PowerType, Game, class_119, PET_TYPES, get_egg_id
 from BitBuffer import BitBuffer
 from globals import build_start_skit_packet
-from missions import get_mission_extra
+from missions import get_mission_extra, get_mission_by_dungeon, get_mission_def
 from accounts import save_characters
 from globals import send_gold_reward, send_gear_reward, send_hp_update, send_material_reward, GS, send_npc_dialog, send_consumable_reward, send_charm_reward, send_mount_reward, send_dye_reward, send_new_pet_packet, get_npc_props
 from game_data import get_random_gear_id
@@ -1031,6 +1031,57 @@ def handle_set_level_complete(session, data):
     pkt_required_kills     = br.read_method_9()
     pkt_level_width_score  = br.read_method_9()
 
+    current_level = session.current_level
+    char = session.current_char_dict
+    
+    # --- Mission Progress Logic ---
+    if char and current_level:
+        mission_id = get_mission_by_dungeon(current_level)
+        if mission_id:
+            mission_id_str = str(mission_id)
+            missions = char.get("missions", {})
+            
+            # Check if player has this mission active
+            if mission_id_str in missions:
+                m_data = missions[mission_id_str]
+                # state 1 = active, 0 = available (not accepted), 2 = complete
+                if m_data.get("state") == 1:
+                    m_def = get_mission_def(mission_id)
+                    req_count = int(m_def.get("highscore", 1)) # 'highscore' maps to CompleteCount in our loader
+                    
+                    # Increment progress
+                    # For dungeons, typically 1 run = 1 kill/count
+                    current_prog = int(m_data.get("progress", 0))
+                    new_prog = current_prog + 1
+                    m_data["progress"] = new_prog
+                    
+                    # Send Progress Update Packet (0x83)
+                    # PKTTYPE_MISSION_PROGRESS: [MissionID:4][Progress:4]
+                    bb_prog = BitBuffer()
+                    bb_prog.write_method_4(mission_id)
+                    bb_prog.write_method_4(new_prog)
+                    body_prog = bb_prog.to_bytes()
+                    pkt_prog = struct.pack(">HH", 0x83, len(body_prog)) + body_prog
+                    session.conn.sendall(pkt_prog)
+                    print(f"[Mission] Updated Mission {mission_id} progress to {new_prog}/{req_count}")
+
+                    # Check completion
+                    if new_prog >= req_count:
+                        m_data["state"] = 2 # Mark complete
+                        m_data["complete"] = 1 # Legacy flag
+                        
+                        # Send Complete Packet (0x84)
+                        # Send Complete Packet (0x84)
+                        bb_comp = BitBuffer()
+                        bb_comp.write_method_4(mission_id)
+                        bb_comp.write_method_11(0, 1) # IsDungeon bool flag
+                        body_comp = bb_comp.to_bytes()
+                        pkt_comp = struct.pack(">HH", 0x84, len(body_comp)) + body_comp
+                        session.conn.sendall(pkt_comp)
+                        print(f"[Mission] Mission {mission_id} COMPLETED!")
+                        
+            save_characters(session.user_id, session.char_list)
+
     # Calculate actual kills using authoritative server dungeon tracker when available
     run = GS.dungeon_runs.get(session.current_level)
     if run:
@@ -1233,6 +1284,52 @@ def handle_badge_request(session, data):
     br = BitReader(data[4:])
     badge_key = br.read_method_26()
     print(f"[0x8D] Badge request: {badge_key}")
+
+    # Resolve badge key to mission ID
+    from missions import get_mission_id_by_name, get_mission_def
+    mission_id = get_mission_id_by_name(badge_key)
+    if mission_id is None:
+        print(f"[Badge] Unknown badge key: {badge_key}")
+        return
+
+    char = session.current_char_dict
+    if not char:
+        return
+
+    missions = char.setdefault("missions", {})
+    mid_str = str(mission_id)
+    m_data = missions.get(mid_str, {})
+
+    # Already completed or turned in → skip
+    state = m_data.get("state", 0)
+    if state >= 2:
+        print(f"[Badge] {badge_key} (ID {mission_id}) already completed for {char.get('name', '?')}")
+        return
+
+    # Ensure mission entry exists and mark active → completed
+    m_data["state"] = 2
+    m_data["progress"] = 1
+    m_data["complete"] = 1
+    missions[mid_str] = m_data
+
+    # Send progress packet (0x83)
+    bb_prog = BitBuffer()
+    bb_prog.write_method_4(mission_id)
+    bb_prog.write_method_4(1)  # progress = 1
+    body_prog = bb_prog.to_bytes()
+    pkt_prog = struct.pack(">HH", 0x83, len(body_prog)) + body_prog
+    session.conn.sendall(pkt_prog)
+
+    # Send completion packet (0x84)
+    bb_comp = BitBuffer()
+    bb_comp.write_method_4(mission_id)
+    bb_comp.write_method_11(0, 1)  # IsDungeon = false
+    body_comp = bb_comp.to_bytes()
+    pkt_comp = struct.pack(">HH", 0x84, len(body_comp)) + body_comp
+    session.conn.sendall(pkt_comp)
+
+    save_characters(session.user_id, session.char_list)
+    print(f"[Badge] {char.get('name', '?')} achieved badge: {badge_key} (Mission {mission_id}) COMPLETED!")
 
 #TODO...
 def handle_power_use(session, data):
@@ -1618,7 +1715,21 @@ def handle_talk_to_npc(session, data):
         if npc_type_norm == contact:
             if state == 0:
                 dialogue_id = 2  # OfferText
-                mission_id = 0
+                mission_id = mid
+
+                # Auto-accept the mission
+                mdata["state"] = 1
+                save_characters(session.user_id, session.char_list)
+                
+                # Send 0x85 MISSION_ADDED
+                bb_add = BitBuffer()
+                bb_add.write_method_4(mid)
+                bb_add.write_method_11(1, 1) # IsDungeon flag
+                body_add = bb_add.to_bytes()
+                pkt_add = struct.pack(">HH", 0x85, len(body_add)) + body_add
+                session.conn.sendall(pkt_add)
+                
+                print(f"[Mission] Player auto-accepted mission {mid}")
                 break
             elif state == 1:
                 dialogue_id = 3  # ActiveText
@@ -1632,11 +1743,88 @@ def handle_talk_to_npc(session, data):
         # Returning the mission
         if npc_type_norm == ret:
             if state == 1:
-                dialogue_id = 4  # ReturnText
-                mission_id = mid
-                break
+                # If CompleteCount is 0, they don't need to kill things, just talk to complete
+                m_def = get_mission_def(mid)
+                req_count = int(m_def.get("highscore", 1)) # highscore maps to CompleteCount
+                if req_count <= 0:
+                    # Automatically complete and return it
+                    mdata["state"] = 3 # Turned in
+                    
+                    dialogue_id = 4 # ReturnText
+                    mission_id = mid
+                    
+                    # Grant Rewards
+                    exp_reward_type = m_def.get("expreward")
+                    if exp_reward_type == "M":
+                        from globals import send_xp_reward
+                        send_xp_reward(session, session.current_char_dict.get("level", 1) * 10)
+                    elif exp_reward_type == "L":
+                        from globals import send_xp_reward
+                        send_xp_reward(session, session.current_char_dict.get("level", 1) * 20)
+                        
+                    gold_reward_type = m_def.get("goldreward")
+                    if gold_reward_type == "M":
+                        from globals import send_gold_reward
+                        send_gold_reward(session, session.current_char_dict.get("level", 1) * 5)
+                    elif gold_reward_type == "L":
+                        from globals import send_gold_reward
+                        send_gold_reward(session, session.current_char_dict.get("level", 1) * 10)
+                    
+                    save_characters(session.user_id, session.char_list)
+                    
+                    # Send Mission Complete Packet!
+                    bb_comp = BitBuffer()
+                    bb_comp.write_method_4(mid)
+                    bb_comp.write_method_11(0, 1) # IsDungeon completion flag
+                    body_comp = bb_comp.to_bytes()
+                    pkt_comp = struct.pack(">HH", 0x84, len(body_comp)) + body_comp
+                    session.conn.sendall(pkt_comp)
+                    
+                    print(f"[Mission] Player completed Talk-to-NPC mission {mid}")
+                    break
+                else:
+                    dialogue_id = 3  # ActiveText (Still needs objectives)
+                    mission_id = mid
+                    break
             elif state == 2:
-                dialogue_id = 5  # PraiseText
+                dialogue_id = 4  # ReturnText - They finished the objective, are returning it!
+                mission_id = mid
+                
+                # They turn it in.
+                mdata["state"] = 3 # Turned in
+                
+                # Grant Rewards
+                m_def = get_mission_def(mid)
+                exp_reward_type = m_def.get("expreward")
+                if exp_reward_type == "M":
+                    from globals import send_xp_reward
+                    send_xp_reward(session, session.current_char_dict.get("level", 1) * 10)
+                elif exp_reward_type == "L":
+                    from globals import send_xp_reward
+                    send_xp_reward(session, session.current_char_dict.get("level", 1) * 20)
+                    
+                gold_reward_type = m_def.get("goldreward")
+                if gold_reward_type == "M":
+                    from globals import send_gold_reward
+                    send_gold_reward(session, session.current_char_dict.get("level", 1) * 5)
+                elif gold_reward_type == "L":
+                    from globals import send_gold_reward
+                    send_gold_reward(session, session.current_char_dict.get("level", 1) * 10)
+                
+                save_characters(session.user_id, session.char_list)
+                
+                # Send Complete Packet
+                bb_comp = BitBuffer()
+                bb_comp.write_method_4(mid)
+                bb_comp.write_method_11(0, 1) # IsDungeon completion flag
+                body_comp = bb_comp.to_bytes()
+                pkt_comp = struct.pack(">HH", 0x84, len(body_comp)) + body_comp
+                session.conn.sendall(pkt_comp)
+                
+                print(f"[Mission] Player returned and completed objective mission {mid}")
+                break
+            elif state == 3:
+                dialogue_id = 5 # PraiseText once it's fully done
                 mission_id = mid
                 break
 
@@ -2578,6 +2766,14 @@ def handle_grant_reward(session, data):
     # APPLY XP REWARD (Critical for client-side mobs)
     # ---------------------------------------------------------
     if exp > 0:
+        # Server-side XP recalculation: don't trust client-reported XP
+        from game_data import calculate_npc_exp
+        if ent_name:
+            npc_level = int(ent_type_data.get("Level", "1"))
+            server_xp = calculate_npc_exp(ent_name, npc_level)
+            if server_xp > 0:
+                exp = min(exp, server_xp)  # Cap at server-calculated value
+        
         # 1. Send XP Packet to Client
         from globals import send_xp_reward
         send_xp_reward(session, exp)

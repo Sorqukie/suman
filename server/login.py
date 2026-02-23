@@ -31,7 +31,10 @@ CLIENT_SPAWN_NPC_LEVELS = {
     "EmeraldGlades", "EmeraldGladesHard",
     "Castle", "CastleHard",
     "ShazariDesert", "ShazariDesertHard",
-    "JadeCity", "JadeCityHard"
+    "ShazariDesert", "ShazariDesertHard",
+    "JadeCity", "JadeCityHard",
+    "TutorialBoat",
+    "TutorialDungeon"
 }
 CLIENT_SPAWN_FALLBACK_SEC = 5.0
 
@@ -248,6 +251,8 @@ def handle_login_character_create(session, data):
         "skinColor": skin_color,
         "shirtColor": shirt_color,
         "pantColor": pant_color,
+        # Remove initial mission since we're starting at Wolf's End
+        "missions": {}
     })
 
     session.char_list.append(new_char)
@@ -500,7 +505,10 @@ def handle_gameserver_login(session, data):
             send_quest_progress(session, 0)
             # Some clients may not emit NPC 0x08 spawns for dungeon maps in non-dev mode.
             # Fallback keeps the dungeon playable instead of leaving it empty.
-            _start_client_spawn_fallback(session, force_reload=is_dungeon)
+            # Skip fallback for TutorialBoat and TutorialDungeon — the SWF handles its own entity spawning
+            # and the fallback would create duplicate NPCs on top of client-spawned ones.
+            if session.current_level not in ("TutorialBoat", "TutorialDungeon"):
+                _start_client_spawn_fallback(session, force_reload=is_dungeon)
     else:
         _spawn_server_level_npcs_for_session(session, force_reload=is_dungeon)
 

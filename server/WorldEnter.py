@@ -55,7 +55,9 @@ def _resolve_masterclass_id(char: dict) -> int:
     if best_building_id in BUILDING_TO_MASTERCLASS and best_rank > 0:
         return BUILDING_TO_MASTERCLASS[best_building_id]
 
-    return CLASS_DEFAULT_MASTERCLASS.get(class_name, 0)
+    # No talent investment → no master class; return 0 so the client
+    # won't auto-assign a subclass ability (e.g. Permafrost Clone).
+    return raw if raw else 0
 
 
 def _normalize_talent_nodes(raw_nodes):
