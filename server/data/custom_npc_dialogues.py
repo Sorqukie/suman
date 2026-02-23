@@ -16,46 +16,27 @@
 
 CUSTOM_DIALOGUES = {
     "SwampRoadNorthHard": {
-        # Special statues now use 5-line bubble dialogue.
+        # Special statues use Skit (0x7B) for blue arrow navigation UI.
+        # dialogue_id=0 shows the client's built-in statue description.
         "LuBu": {
-            "type": "bubble",
-            "texts": [
-                "Third Place, LuBu.",
-                "With divine might in his arms...",
-                "And holy vengeance in his swing...",
-                "LuBu cut down the Green Knight.",
-                "For glory and his King."
-            ]
+            "type": "skit",
+            "dialogue_id": 0,
+            "mission_id": 0
         },
         "Clintt": {
-            "type": "bubble",
-            "texts": [
-                "First Place, Clintt.",
-                "Her mastery of magic...",
-                "And prowess with a staff.",
-                "Shamed the Green Knight...",
-                "And gave her the last laugh."
-            ]
+            "type": "skit",
+            "dialogue_id": 0,
+            "mission_id": 0
         },
         "PurpleRed": {
-            "type": "bubble",
-            "texts": [
-                "First Place, PurpleRed.",
-                "With arcane power and skill...",
-                "The Green Knight did she slay.",
-                "Now Purple and Red...",
-                "Are the colors of the day."
-            ]
+            "type": "skit",
+            "dialogue_id": 0,
+            "mission_id": 0
         },
         "JeromeLin": {
-            "type": "bubble",
-            "texts": [
-                "Fourth Place, JeromeLin.",
-                "From the shadows he struck...",
-                "His blade quick and true.",
-                "JeromeLin beat the Green Knight...",
-                "Many more times than did you."
-            ]
+            "type": "skit",
+            "dialogue_id": 0,
+            "mission_id": 0
         },
         # Regular NPCs with rotating bubble lines.
         # Each NPC has a unique line set to avoid cross-NPC dialog overlap.
@@ -99,7 +80,29 @@ CUSTOM_DIALOGUES = {
                 "If the roots shift underfoot, step back slowly."
             ]
         },
+        # Alias by ent_name for client-spawn fallback paths.
+        "NPCIeld": {
+            "type": "bubble",
+            "texts": [
+                "Roots remember every trespass.",
+                "The willows bend toward liars first.",
+                "Do not cut the pale vines; they bleed spores.",
+                "The trees are restless tonight, and they know your scent.",
+                "If the roots shift underfoot, step back slowly."
+            ]
+        },
         "SRN_Mayor01Hard": {
+            "type": "bubble",
+            "texts": [
+                "We ration lantern oil after sunset.",
+                "No one patrols alone beyond the north gate.",
+                "Bring news before heroics; panic kills faster than claws.",
+                "If you help this town, we remember it.",
+                "At dawn we count heads before we count coin."
+            ]
+        },
+        # Alias by ent_name for client-spawn fallback paths.
+        "NPCAlderman": {
             "type": "bubble",
             "texts": [
                 "We ration lantern oil after sunset.",
@@ -132,45 +135,26 @@ CUSTOM_DIALOGUES = {
     },
 
     "SwampRoadNorth": {
+        # Special statues use Skit (0x7B) for blue arrow navigation UI.
         "LuBu": {
-            "type": "bubble",
-            "texts": [
-                "Third Place, LuBu.",
-                "With divine might in his arms...",
-                "And holy vengeance in his swing...",
-                "LuBu cut down the Green Knight.",
-                "For glory and his King."
-            ]
+            "type": "skit",
+            "dialogue_id": 0,
+            "mission_id": 0
         },
         "Clintt": {
-            "type": "bubble",
-            "texts": [
-                "First Place, Clintt.",
-                "Her mastery of magic...",
-                "And prowess with a staff.",
-                "Shamed the Green Knight...",
-                "And gave her the last laugh."
-            ]
+            "type": "skit",
+            "dialogue_id": 0,
+            "mission_id": 0
         },
         "PurpleRed": {
-            "type": "bubble",
-            "texts": [
-                "First Place, PurpleRed.",
-                "With arcane power and skill...",
-                "The Green Knight did she slay.",
-                "Now Purple and Red...",
-                "Are the colors of the day."
-            ]
+            "type": "skit",
+            "dialogue_id": 0,
+            "mission_id": 0
         },
         "JeromeLin": {
-            "type": "bubble",
-            "texts": [
-                "Fourth Place, JeromeLin.",
-                "From the shadows he struck...",
-                "His blade quick and true.",
-                "JeromeLin beat the Green Knight...",
-                "Many more times than did you."
-            ]
+            "type": "skit",
+            "dialogue_id": 0,
+            "mission_id": 0
         },
         "Dane": {
             "type": "bubble",

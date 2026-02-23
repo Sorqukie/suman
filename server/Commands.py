@@ -43,6 +43,11 @@ SPECIAL_STATUE_BY_ID = {
     # Additional remapped IDs observed on 2026-02-22 (PalokHard crossover cases)
     42628949: "LuBu",
     43022165: "JeromeLin",
+    # Remapped IDs observed on 2026-02-23 (SwampRoadNorthHard zone-change sessions)
+    34684859: "LuBu",
+    34947003: "PurpleRed",
+    35012539: "Clintt",
+    35078075: "JeromeLin",
 }
 
 SPECIAL_STATUE_BY_PREFIX = {
@@ -57,26 +62,18 @@ SPECIAL_STATUE_BY_PREFIX = {
 # rel_idx = (npc_id >> 16) - (client_ent_id >> 16)
 SPECIAL_STATUE_BY_REL_IDX = {
     "SwampRoadNorth": {
-        # Canonical statue slots
+        # Canonical statue slots only — shifted slots removed to avoid
+        # overlap with regular NPC rel indices (30,34,35,36).
         27: "LuBu",
         31: "PurpleRed",
         32: "Clintt",
         33: "JeromeLin",
-        # Observed shifted slots (+3) in some client-spawn sessions
-        30: "LuBu",
-        34: "PurpleRed",
-        35: "Clintt",
-        36: "JeromeLin",
     },
     "SwampRoadNorthHard": {
         27: "LuBu",
         31: "PurpleRed",
         32: "Clintt",
         33: "JeromeLin",
-        30: "LuBu",
-        34: "PurpleRed",
-        35: "Clintt",
-        36: "JeromeLin",
     },
 }
 
@@ -208,11 +205,33 @@ SWAMP_DIALOGUE_CANONICAL_REL_IDX = {
     "danehard": 36,
 }
 
+# Canonical dialogue aliases by level.
+# These map raw ent names observed in client-spawn/startup sessions to the
+# existing custom dialogue keys for that level.
+LEVEL_DIALOGUE_KEY_ALIASES = {
+    "SwampRoadNorthHard": {
+        "npcalderman": "SRN_Mayor01Hard",
+        "npcield": "IeldHard",
+        "npcswampvillager02": "SRN_Merchant01Hard",
+        "npcswampvillager03": "SRN_Trainer01Hard",
+        "npcyolaf": "YolafHard",
+        "npcdane": "DaneHard",
+        "npcbede": "BedeHard",
+    },
+}
+
 _LEVEL_NPC_TEMPLATE_CACHE = {}
 
 
 def _norm_dialog_key(value):
     return (value or "").replace(" ", "").replace("_", "").lower()
+
+
+def _alias_dialogue_key_for_level(level_name, dialogue_key):
+    if not dialogue_key:
+        return dialogue_key
+    alias_map = LEVEL_DIALOGUE_KEY_ALIASES.get(level_name, {})
+    return alias_map.get(_norm_dialog_key(dialogue_key), dialogue_key)
 
 
 def _npc_character_name(npc):
@@ -238,11 +257,133 @@ def _npc_display_name(npc):
     return npc.get("name") or npc.get("entType") or ""
 
 
+SPECIAL_STATUE_DIALOGUE_KEYS = {"lubu", "clintt", "purplered", "jeromelin"}
+SPECIAL_STATUE_PROXIMITY_MAX_DIST_SQ = 500 * 500
+SWAMP_REGULAR_PROXIMITY_MAX_DIST_SQ = 500 * 500
+
+
+def _is_special_statue_dialogue_key(dialogue_key):
+    return _norm_dialog_key(dialogue_key) in SPECIAL_STATUE_DIALOGUE_KEYS
+
+
+def _npc_looks_like_special_statue(npc):
+    if not isinstance(npc, dict):
+        return False
+    char_name_norm = _norm_dialog_key(_npc_character_name(npc))
+    if char_name_norm in SPECIAL_STATUE_BY_CHARACTER_NAME:
+        return True
+    return _norm_dialog_key(_npc_display_name(npc)) == "halloweenstatues"
+
+
 def _npc_abs_idx(npc_id):
     try:
         return int(npc_id) >> 16
     except Exception:
         return None
+
+
+def _session_player_pos(session):
+    if session is None:
+        return None
+
+    # Prefer live runtime player coordinates.
+    player_id = getattr(session, "clientEntID", None)
+    entities = getattr(session, "entities", None)
+    if player_id and isinstance(entities, dict):
+        player = entities.get(player_id)
+        if isinstance(player, dict):
+            px = player.get("pos_x", player.get("x"))
+            py = player.get("pos_y", player.get("y"))
+            if isinstance(px, (int, float)) and isinstance(py, (int, float)):
+                return float(px), float(py)
+
+    # Startup fallback: before self 0x08 arrives, use saved CurrentLevel coords
+    # so proximity-based NPC classification works on first entry.
+    char = getattr(session, "current_char_dict", None)
+    if isinstance(char, dict):
+        current = char.get("CurrentLevel")
+        if isinstance(current, dict):
+            current_level_name = current.get("name")
+            session_level_name = getattr(session, "current_level", None)
+            if (
+                not session_level_name
+                or not current_level_name
+                or current_level_name == session_level_name
+            ):
+                px = current.get("x")
+                py = current.get("y")
+                if isinstance(px, (int, float)) and isinstance(py, (int, float)):
+                    return float(px), float(py)
+    return None
+
+
+def _resolve_special_statue_by_player_proximity(session, level_name):
+    if level_name not in SPECIAL_STATUE_LEVELS:
+        return None, None
+
+    player_pos = _session_player_pos(session)
+    if player_pos is None:
+        return None, None
+
+    idx_map = _get_level_npc_template_map(level_name)
+    if not idx_map:
+        return None, None
+
+    best_name = None
+    best_dist_sq = None
+    for template_idx, statue_name in SWAMP_STATUE_BY_ABS_IDX.get(level_name, {}).items():
+        npc = idx_map.get(int(template_idx))
+        if not isinstance(npc, dict):
+            continue
+        nx = npc.get("x", npc.get("pos_x"))
+        ny = npc.get("y", npc.get("pos_y"))
+        if not isinstance(nx, (int, float)) or not isinstance(ny, (int, float)):
+            continue
+        dx = float(nx) - player_pos[0]
+        dy = float(ny) - player_pos[1]
+        dist_sq = (dx * dx) + (dy * dy)
+        if best_dist_sq is None or dist_sq < best_dist_sq:
+            best_name = statue_name
+            best_dist_sq = dist_sq
+
+    if best_name is not None and best_dist_sq is not None and best_dist_sq <= SPECIAL_STATUE_PROXIMITY_MAX_DIST_SQ:
+        return best_name, best_dist_sq
+    return None, None
+
+
+def _resolve_swamp_regular_by_player_proximity(session, level_name):
+    level_regular_map = SWAMP_REGULAR_NPC_BY_ABS_IDX.get(level_name, {})
+    if not level_regular_map:
+        return None, None
+
+    player_pos = _session_player_pos(session)
+    if player_pos is None:
+        return None, None
+
+    idx_map = _get_level_npc_template_map(level_name)
+    if not idx_map:
+        return None, None
+
+    best_name = None
+    best_dist_sq = None
+    for template_idx, regular_name in level_regular_map.items():
+        npc = idx_map.get(int(template_idx))
+        if not isinstance(npc, dict):
+            continue
+        nx = npc.get("x", npc.get("pos_x"))
+        ny = npc.get("y", npc.get("pos_y"))
+        if not isinstance(nx, (int, float)) or not isinstance(ny, (int, float)):
+            continue
+        dx = float(nx) - player_pos[0]
+        dy = float(ny) - player_pos[1]
+        dist_sq = (dx * dx) + (dy * dy)
+        if best_dist_sq is None or dist_sq < best_dist_sq:
+            best_name = regular_name
+            best_dist_sq = dist_sq
+
+    if best_name is not None and best_dist_sq is not None and best_dist_sq <= SWAMP_REGULAR_PROXIMITY_MAX_DIST_SQ:
+        return best_name, best_dist_sq
+    return None, None
 
 
 def _get_level_cache_dict(session, attr_name):
@@ -262,6 +403,18 @@ def _set_level_cached_rel_base(session, level_name, rel_base_abs):
     if rel_base_abs is None:
         return
     state = _get_level_cache_dict(session, "_npc_rel_base_by_level")
+    state[level_name or ""] = int(rel_base_abs)
+
+
+def _get_level_cached_statue_rel_base(session, level_name):
+    state = _get_level_cache_dict(session, "_statue_rel_base_by_level")
+    return state.get(level_name or "")
+
+
+def _set_level_cached_statue_rel_base(session, level_name, rel_base_abs):
+    if rel_base_abs is None:
+        return
+    state = _get_level_cache_dict(session, "_statue_rel_base_by_level")
     state[level_name or ""] = int(rel_base_abs)
 
 
@@ -307,6 +460,44 @@ def _maybe_seed_level_rel_base(session, level_name, npc_id, dialogue_key):
         _set_level_cached_rel_base(session, level_name, estimated_base)
         return estimated_base
     return existing
+
+
+def _maybe_seed_statue_rel_base(session, level_name, npc_id, dialogue_key):
+    if not _is_special_statue_dialogue_key(dialogue_key):
+        return None
+    canonical_rel = _canonical_rel_idx_for_dialogue_key(dialogue_key)
+    abs_idx = _npc_abs_idx(npc_id)
+    if canonical_rel is None or abs_idx is None:
+        return None
+    estimated_base = abs_idx - canonical_rel
+    existing = _get_level_cached_statue_rel_base(session, level_name)
+    if existing is None:
+        _set_level_cached_statue_rel_base(session, level_name, estimated_base)
+        return estimated_base
+    return existing
+
+
+def _classify_dialogue_entity_kind(
+    level_name,
+    npc_id,
+    npc,
+    client_ent_id=None,
+    rel_base_abs=None,
+    statue_name=None,
+):
+    npc_looks_like_statue = _npc_looks_like_special_statue(npc)
+    if statue_name or npc_looks_like_statue:
+        return "statue", npc_looks_like_statue, None
+
+    regular_name_hint = resolve_swamp_regular_npc_name(
+        level_name,
+        npc_id,
+        client_ent_id=client_ent_id,
+        rel_base_abs=rel_base_abs,
+    )
+    if regular_name_hint:
+        return "regular", npc_looks_like_statue, regular_name_hint
+    return "unknown", npc_looks_like_statue, None
 
 
 def resolve_swamp_regular_npc_name(level_name, npc_id, client_ent_id=None, rel_base_abs=None):
@@ -379,10 +570,14 @@ def _get_level_npc_template_map(level_name):
     return idx_map
 
 
-def _resolve_npc_template_from_client_id(level_name, npc_id, client_ent_id=None):
+def _resolve_npc_template_from_client_id(level_name, npc_id, client_ent_id=None, session=None):
     """
     Best-effort mapping for client-spawned NPC IDs that don't exist in session.entities.
     Returns (npc_template_dict_or_none, matched_abs_index_or_none).
+
+    Uses clientEntID-relative resolution: template_idx = (npc_id >> 16) - (clientEntID >> 16) - entity_offset.
+    entity_offset is a small constant (typically 3) representing entities the client spawns
+    before template entities. It is calibrated on the first interaction and cached per level.
     """
     idx_map = _get_level_npc_template_map(level_name)
     if not idx_map:
@@ -393,9 +588,6 @@ def _resolve_npc_template_from_client_id(level_name, npc_id, client_ent_id=None)
     except Exception:
         return None, None
 
-    candidates = []
-    seen = set()
-
     def is_dialog_candidate(npc):
         if not isinstance(npc, dict):
             return False
@@ -405,70 +597,193 @@ def _resolve_npc_template_from_client_id(level_name, npc_id, client_ent_id=None)
             return True
         return bool(_npc_display_name(npc))
 
-    def add(value):
-        if not isinstance(value, int):
-            return
-        if value < 0:
-            return
-        if value in seen:
-            return
-        seen.add(value)
-        candidates.append(value)
+    def _resolve_player_pos():
+        return _session_player_pos(session)
 
-    add(abs_idx)
-    add(abs_idx % 256)
-    add(abs_idx % 186)
-    add(abs_idx - 256)
-    add((abs_idx - 256) % 186)
-    add((abs_idx - 127) % 186)
+    def _template_distance_sq_to_player(npc, player_pos):
+        if player_pos is None or not isinstance(npc, dict):
+            return None
+        nx = npc.get("x", npc.get("pos_x"))
+        ny = npc.get("y", npc.get("pos_y"))
+        if not isinstance(nx, (int, float)) or not isinstance(ny, (int, float)):
+            return None
+        dx = float(nx) - player_pos[0]
+        dy = float(ny) - player_pos[1]
+        return (dx * dx) + (dy * dy)
 
+    def _pick_candidate(raw_rel, preferred_offsets, player_pos):
+        candidates = []
+        for order_idx, entity_offset in enumerate(preferred_offsets):
+            candidate_idx = raw_rel - entity_offset
+            if candidate_idx < 0:
+                continue
+            npc = idx_map.get(candidate_idx)
+            if not npc or not is_dialog_candidate(npc):
+                continue
+            dist_sq = _template_distance_sq_to_player(npc, player_pos)
+            candidates.append((order_idx, entity_offset, candidate_idx, npc, dist_sq))
+
+        if not candidates:
+            return None
+
+        # In SwampRoadNorth(+Hard), relative slots can shift around statues after
+        # region changes. When possible, choose the template nearest to the
+        # player's live position instead of trusting raw offset order.
+        if player_pos is not None:
+            with_dist = [row for row in candidates if row[4] is not None]
+            if with_dist:
+                best = min(with_dist, key=lambda row: (row[4], row[0], abs(row[1])))
+                return best[1], best[2], best[3]
+
+        best = min(candidates, key=lambda row: row[0])
+        return best[1], best[2], best[3]
+
+    # PRIMARY: Direct client-relative resolution (works when client_abs_idx > 0).
     if client_ent_id is not None:
         try:
             client_abs_idx = int(client_ent_id) >> 16
         except Exception:
             client_abs_idx = 0
-        rel_idx = abs_idx - client_abs_idx
-        add(rel_idx)
-        add(rel_idx % 256)
-        add(rel_idx % 186)
-        add(rel_idx - 256)
-        add((rel_idx - 256) % 186)
 
-    # tolerate off-by-one shifts seen on some maps
-    for base in list(candidates):
-        add(base - 1)
-        add(base + 1)
+        if client_abs_idx and client_abs_idx > 0:
+            raw_rel = abs_idx - client_abs_idx
 
-    for idx in candidates:
-        npc = idx_map.get(idx)
-        if is_dialog_candidate(npc):
-            return dict(npc), idx
+            # Check cached entity offset for this level.
+            cached_offset = None
+            if session is not None:
+                offset_cache = getattr(session, "_client_entity_offset_by_level", None)
+                if isinstance(offset_cache, dict):
+                    cached_offset = offset_cache.get(level_name)
+            preferred_order = [3, 0, 1, 2, 4, 5, 6, 7, 8]
+            if level_name in SPECIAL_STATUE_LEVELS:
+                # Allow small negative offsets for SwampRoadNorth(+Hard), where
+                # statue slots can move behind regular slots after remaps.
+                preferred_order.extend([-1, -2, -3, -4, -5, -6, -7, -8])
 
-    # Last resort: choose nearest interactable template by modulo-256 distance.
-    # This keeps dialogue functional even when client NPC IDs are heavily remapped.
-    target_mod = abs_idx % 256
-    best = None
-    for idx, npc in idx_map.items():
-        if not isinstance(npc, dict):
-            continue
-        if not is_dialog_candidate(npc):
-            continue
-        char_name = _npc_character_name(npc)
-        imod = idx % 256
-        delta = abs(imod - target_mod)
-        delta = min(delta, 256 - delta)
-        score = (
-            delta,
-            1 if _norm_dialog_key(char_name).startswith("specialhalloweenstatue") else 0,
-        )
-        if best is None or score < best[0]:
-            best = (score, idx, npc)
+            search_offsets = []
+            if cached_offset is not None:
+                try:
+                    search_offsets.append(int(cached_offset))
+                except Exception:
+                    pass
+            search_offsets.extend(off for off in preferred_order if off not in search_offsets)
 
-    if best is not None:
-        _, idx, npc = best
-        return dict(npc), idx
+            picked = _pick_candidate(raw_rel, search_offsets, _resolve_player_pos())
+            if picked is not None:
+                entity_offset, candidate_idx, npc = picked
+                if cached_offset != entity_offset:
+                    _cache_entity_offset(session, level_name, entity_offset)
+                return dict(npc), candidate_idx
+
+    # SECONDARY: Zone-offset-based resolution using multi-interaction voting.
+    # Records all seen NPC abs_idx values for the level. For each candidate
+    # zone_offset, checks if ALL seen values map to valid dialog NPCs. The
+    # correct offset is the one consistent with all observations.
+    if session is not None:
+        # Record this abs_idx.
+        seen_set = getattr(session, "_seen_npc_abs_by_level", None)
+        if not isinstance(seen_set, dict):
+            seen_set = {}
+            setattr(session, "_seen_npc_abs_by_level", seen_set)
+        level_seen = seen_set.setdefault(level_name, set())
+        level_seen.add(abs_idx)
+
+        # Check cached zone offset first.
+        zo_cache = getattr(session, "_zone_offset_by_level", None)
+        if isinstance(zo_cache, dict):
+            cached_zo = zo_cache.get(level_name)
+            if cached_zo is not None:
+                candidate_idx = abs_idx - cached_zo
+                if candidate_idx >= 0:
+                    npc = idx_map.get(candidate_idx)
+                    if npc and is_dialog_candidate(npc):
+                        return dict(npc), candidate_idx
+                # Cached offset failed — recalibrate.
+
+        # Build set of dialog-capable template indices.
+        dialog_indices = set()
+        for tidx, tnpc in idx_map.items():
+            if is_dialog_candidate(tnpc):
+                dialog_indices.add(tidx)
+
+        player_pos = _resolve_player_pos()
+        consistent_candidates = []
+        # Try each dialog-capable template as the base for computing the offset.
+        for tidx in sorted(dialog_indices):
+            candidate_offset = abs_idx - tidx
+            if candidate_offset <= 0:
+                continue
+            # Validate: does this offset explain ALL previously seen abs_idx values?
+            all_consistent = True
+            for seen_abs in level_seen:
+                seen_template_idx = seen_abs - candidate_offset
+                if seen_template_idx not in dialog_indices:
+                    all_consistent = False
+                    break
+            if all_consistent:
+                npc = idx_map.get(tidx)
+                if npc and is_dialog_candidate(npc):
+                    dist_sq = _template_distance_sq_to_player(npc, player_pos)
+                    consistent_candidates.append((dist_sq, abs(candidate_offset), tidx, npc, candidate_offset))
+
+        if consistent_candidates:
+            # Prefer the closest template to the live player position when available.
+            # This avoids locking to the first dialog index (often Rose) on first talk.
+            with_dist = [row for row in consistent_candidates if row[0] is not None]
+            if with_dist:
+                _, _, tidx, npc, candidate_offset = min(with_dist, key=lambda row: (row[0], row[1], row[2]))
+            else:
+                _, _, tidx, npc, candidate_offset = min(consistent_candidates, key=lambda row: (row[1], row[2]))
+            _cache_zone_offset(session, level_name, candidate_offset)
+            return dict(npc), tidx
+
+        # No fully consistent offset found yet (need more observations).
+        # Return a distance-ranked valid match without caching.
+        provisional = []
+        for tidx in sorted(dialog_indices):
+            candidate_offset = abs_idx - tidx
+            if candidate_offset <= 0:
+                continue
+            npc = idx_map.get(tidx)
+            if npc and is_dialog_candidate(npc):
+                dist_sq = _template_distance_sq_to_player(npc, player_pos)
+                provisional.append((dist_sq, abs(candidate_offset), tidx, npc))
+        if provisional:
+            with_dist = [row for row in provisional if row[0] is not None]
+            if with_dist:
+                _, _, tidx, npc = min(with_dist, key=lambda row: (row[0], row[1], row[2]))
+            else:
+                _, _, tidx, npc = min(provisional, key=lambda row: (row[1], row[2]))
+            return dict(npc), tidx
+
+    # LAST RESORT: exact abs_idx match (works for first-visit static IDs).
+    npc = idx_map.get(abs_idx)
+    if npc and is_dialog_candidate(npc):
+        return dict(npc), abs_idx
 
     return None, None
+
+
+def _cache_entity_offset(session, level_name, entity_offset):
+    """Cache the calibrated entity offset for a level on the session."""
+    if session is None:
+        return
+    cache = getattr(session, "_client_entity_offset_by_level", None)
+    if not isinstance(cache, dict):
+        cache = {}
+        setattr(session, "_client_entity_offset_by_level", cache)
+    cache[level_name] = entity_offset
+
+
+def _cache_zone_offset(session, level_name, zone_offset):
+    """Cache the zone entity offset (abs_idx - template_idx) per level."""
+    if session is None:
+        return
+    cache = getattr(session, "_zone_offset_by_level", None)
+    if not isinstance(cache, dict):
+        cache = {}
+        setattr(session, "_zone_offset_by_level", cache)
+    cache[level_name] = zone_offset
 
 
 def _resolve_special_statue_name_with_source(
@@ -483,16 +798,22 @@ def _resolve_special_statue_name_with_source(
     if mapped_name:
         return mapped_name, "by_id"
 
+    # 2) Character-name mapping (template/cue based).
+    char_name_norm = _norm_dialog_key(_npc_character_name(npc))
+    mapped_name = SPECIAL_STATUE_BY_CHARACTER_NAME.get(char_name_norm)
+    if mapped_name:
+        return mapped_name, "by_character_name"
+
     abs_idx = _npc_abs_idx(npc_id)
 
-    # 2) Session-calibrated relative base resolution.
+    # 3) Session-calibrated relative base resolution.
     if abs_idx is not None and rel_base_abs is not None:
         level_rel_base_map = SPECIAL_STATUE_BY_REL_BASE_IDX.get(level_name, {})
         mapped_name = level_rel_base_map.get(abs_idx - int(rel_base_abs))
         if mapped_name:
             return mapped_name, "by_rel_base"
 
-    # 3) Client-spawn remap resolver (player-relative index).
+    # 4) Client-relative canonical statue slots.
     if abs_idx is not None and level_name in SPECIAL_STATUE_LEVELS and client_ent_id is not None:
         try:
             client_abs = int(client_ent_id) >> 16
@@ -504,12 +825,6 @@ def _resolve_special_statue_name_with_source(
             if mapped_name:
                 return mapped_name, "by_rel_client"
 
-    # 4) Character-name fallback.
-    char_name_norm = _norm_dialog_key(_npc_character_name(npc))
-    mapped_name = SPECIAL_STATUE_BY_CHARACTER_NAME.get(char_name_norm)
-    if mapped_name:
-        return mapped_name, "by_character_name"
-
     # 5) Absolute slot fallback.
     level_abs_map = SWAMP_STATUE_BY_ABS_IDX.get(level_name, {})
     if abs_idx is not None and level_abs_map:
@@ -517,18 +832,6 @@ def _resolve_special_statue_name_with_source(
         if mapped_name:
             return mapped_name, "by_abs_slot"
 
-    # 6) Prefix fallback (only when template name is verified).
-    if level_name not in SPECIAL_STATUE_LEVELS or not npc:
-        return None, None
-
-    npc_name_norm = _norm_dialog_key(_npc_display_name(npc))
-    if npc_name_norm != "halloweenstatues":
-        return None, None
-
-    prefix = (npc_id >> 16) & 0xFFFF
-    mapped_name = SPECIAL_STATUE_BY_PREFIX.get(prefix)
-    if mapped_name:
-        return mapped_name, "by_prefix"
     return None, None
 
 
@@ -555,16 +858,21 @@ def reset_dialogue_runtime_state(session, old_level=None, new_level=None):
     Called on zone transfers so dialogue order does not bleed between zones.
     """
     # Per-session caches used by current/legacy dialogue flows.
+    # NOTE: _custom_dialog_rotation_state is intentionally preserved
+    # so dialogue cycling position survives zone changes.
     for attr in (
         "_npc_chat_history",
         "_story_player_idx_by_level",
         "_story_statue_id_cache",
         "_npc_dialog_state",
-        "_custom_dialog_rotation_state",
         "_regular_npc_dialog_state",
         "_story_npc_dialog_state",
         "_npc_rel_base_by_level",
+        "_statue_rel_base_by_level",
         "_dialogue_key_pin_by_level",
+        "_client_entity_offset_by_level",
+        "_zone_offset_by_level",
+        "_seen_npc_abs_by_level",
     ):
         cache = getattr(session, attr, None)
         if isinstance(cache, dict):
@@ -594,6 +902,21 @@ def reset_dialogue_runtime_state(session, old_level=None, new_level=None):
         f"[{session.addr}] [DialogReset] old_level={old_level} -> new_level={new_level} "
         f"(character={char_id})"
     )
+
+    # Regular NPC bubble rotation should restart after every zone transition.
+    rotation_state = getattr(session, "_custom_dialog_rotation_state", None)
+    if isinstance(rotation_state, dict):
+        for lvl in (old_level, new_level):
+            if not lvl:
+                continue
+            level_state = rotation_state.get(lvl)
+            if not isinstance(level_state, dict):
+                continue
+            for key in list(level_state.keys()):
+                if not _is_special_statue_dialogue_key(key):
+                    level_state.pop(key, None)
+            if not level_state:
+                rotation_state.pop(lvl, None)
 
 
 def _pick_custom_bubble_text(session, level_name, dialogue_key, custom_entry):
@@ -926,12 +1249,86 @@ def handle_talk_to_npc(session, data):
     level_name = session.current_level
     level_dialogues = CUSTOM_DIALOGUES.get(level_name, {})
     rel_base_abs = _get_level_cached_rel_base(session, level_name)
+    statue_rel_base_abs = _get_level_cached_statue_rel_base(session, level_name)
 
     # 1. Get NPC Object
     npc = session.entities.get(npc_id)
     if not npc:
         from globals import get_npc_props
         npc = get_npc_props(level_name, npc_id)
+    abs_idx = _npc_abs_idx(npc_id)
+    regular_abs_slots = set(SWAMP_REGULAR_NPC_BY_ABS_IDX.get(level_name, {}).keys())
+    statue_abs_slots = set(SWAMP_STATUE_BY_ABS_IDX.get(level_name, {}).keys())
+
+    # Strict statue-only resolution candidate (ordered by source).
+    statue_name, statue_source = _resolve_special_statue_name_with_source(
+        npc_id,
+        session.clientEntID,
+        npc=npc,
+        level_name=level_name,
+        rel_base_abs=statue_rel_base_abs,
+    )
+    proximity_statue_name, proximity_dist_sq = _resolve_special_statue_by_player_proximity(
+        session, level_name
+    )
+    proximity_regular_name, proximity_regular_dist_sq = _resolve_swamp_regular_by_player_proximity(
+        session, level_name
+    )
+    prefer_regular_proximity = (
+        proximity_regular_name
+        and (
+            not proximity_statue_name
+            or (
+                proximity_regular_dist_sq is not None
+                and proximity_dist_sq is not None
+                and float(proximity_regular_dist_sq) < float(proximity_dist_sq)
+            )
+        )
+    )
+    if (
+        not statue_name
+        and proximity_statue_name
+        and not prefer_regular_proximity
+        and (
+            not npc
+            or _npc_looks_like_special_statue(npc)
+            or (abs_idx is not None and abs_idx not in regular_abs_slots)
+        )
+    ):
+        statue_name = proximity_statue_name
+        statue_source = "by_player_proximity"
+        print(
+            f"[{session.addr}] [PKT0x7A] Statue proximity lock: "
+            f"npc_id={npc_id}, abs_idx={abs_idx}, statue={statue_name}, "
+            f"dist_sq={int(proximity_dist_sq or 0)}, level={level_name}"
+        )
+
+    entity_kind, npc_looks_like_statue, regular_name_hint = _classify_dialogue_entity_kind(
+        level_name,
+        npc_id,
+        npc,
+        client_ent_id=session.clientEntID,
+        rel_base_abs=rel_base_abs,
+        statue_name=statue_name,
+    )
+    if (
+        not statue_name
+        and proximity_regular_name
+        and (not proximity_statue_name or prefer_regular_proximity)
+        and entity_kind != "regular"
+        and (
+            not npc
+            or not _npc_looks_like_special_statue(npc)
+            or (abs_idx is not None and abs_idx not in statue_abs_slots)
+        )
+    ):
+        entity_kind = "regular"
+        regular_name_hint = proximity_regular_name
+        print(
+            f"[{session.addr}] [PKT0x7A] Regular proximity lock: "
+            f"npc_id={npc_id}, abs_idx={abs_idx}, npc={regular_name_hint}, "
+            f"dist_sq={int(proximity_regular_dist_sq or 0)}, level={level_name}"
+        )
 
     pinned_key = _get_pinned_dialogue_key(session, level_name, npc_id)
     if pinned_key:
@@ -939,24 +1336,26 @@ def handle_talk_to_npc(session, data):
         if not any(_norm_dialog_key(k) == pinned_norm for k in level_dialogues):
             _unpin_dialogue_key(session, level_name, npc_id)
             pinned_key = None
-
-    # Try statue resolution before template fallback.
-    # This prevents statue IDs from being coerced into regular NPC templates.
-    statue_name, statue_source = _resolve_special_statue_name_with_source(
-        npc_id,
-        session.clientEntID,
-        npc=npc,
-        level_name=level_name,
-        rel_base_abs=rel_base_abs,
-    )
+        else:
+            pinned_is_statue = _is_special_statue_dialogue_key(pinned_key)
+            if pinned_is_statue != (entity_kind == "statue"):
+                _unpin_dialogue_key(session, level_name, npc_id)
+                pinned_key = None
 
     used_template_fallback = False
     if not npc:
+        if level_name in SPECIAL_STATUE_LEVELS and not session.clientEntID and not statue_name:
+            print(
+                f"[{session.addr}] [PKT0x7A] Deferred unresolved NPC talk in statue level: "
+                f"npc_id={npc_id}, level={level_name} (clientEntID missing)"
+            )
+            return
         if not statue_name and not pinned_key:
             fallback_npc, matched_idx = _resolve_npc_template_from_client_id(
                 level_name,
                 npc_id,
                 client_ent_id=session.clientEntID,
+                session=session,
             )
             if fallback_npc:
                 used_template_fallback = True
@@ -966,42 +1365,158 @@ def handle_talk_to_npc(session, data):
                     f"npc_id={npc_id}, abs_idx={npc_id >> 16}, matched_idx={matched_idx}, "
                     f"level={level_name}"
                 )
-            # Retry statue resolution with any recovered template data.
-            statue_name, statue_source = _resolve_special_statue_name_with_source(
-                npc_id,
-                session.clientEntID,
-                npc=npc,
-                level_name=level_name,
-                rel_base_abs=rel_base_abs,
-            )
 
-    # 3. Determine Dialogue Key
-    if statue_name and used_template_fallback and statue_source not in ("by_id", "by_rel_base", "by_rel_client"):
+                # Check if the recovered template is actually a statue
+                # by examining its character_name field (e.g. "Special_Halloween_Statue_ThirdHard").
+                # This is the most reliable identification since character_name is baked into
+                # the JSON template and is not affected by ID remapping after zone changes.
+                fallback_char_norm = _norm_dialog_key(_npc_character_name(fallback_npc))
+                statue_from_template = SPECIAL_STATUE_BY_CHARACTER_NAME.get(fallback_char_norm)
+
+                if statue_from_template:
+                    # Definitively identified as a statue — skip index-based heuristics.
+                    # Do NOT seed rel_base_abs from matched_idx because the template
+                    # slot doesn't match the actual remapped NPC slot.
+                    statue_name = statue_from_template
+                    statue_source = "by_template_character_name"
+                    if matched_idx is not None and _get_level_cached_statue_rel_base(session, level_name) is None:
+                        statue_rel_base_abs = (npc_id >> 16) - matched_idx
+                        _set_level_cached_statue_rel_base(session, level_name, statue_rel_base_abs)
+                    print(
+                        f"[{session.addr}] [PKT0x7A] Statue identified via template character_name: "
+                        f"npc_id={npc_id}, statue={statue_name}, "
+                        f"char_name={_npc_character_name(fallback_npc)}, level={level_name}"
+                    )
+                else:
+                    # Regular NPC template — seed rel_base_abs so
+                    # by_rel_base works for ALL subsequent interactions.
+                    fallback_is_known_regular = matched_idx in regular_abs_slots
+                    if fallback_is_known_regular:
+                        if _get_level_cached_rel_base(session, level_name) is None:
+                            if level_name in SPECIAL_STATUE_LEVELS and _session_player_pos(session) is None:
+                                print(
+                                    f"[{session.addr}] [PKT0x7A] Deferred rel-base seed (no player pos): "
+                                    f"npc_id={npc_id}, abs_idx={npc_id >> 16}, matched_idx={matched_idx}, "
+                                    f"level={level_name}"
+                                )
+                            else:
+                                estimated_base = (npc_id >> 16) - matched_idx
+                                _set_level_cached_rel_base(session, level_name, estimated_base)
+                                rel_base_abs = estimated_base
+                                print(
+                                    f"[{session.addr}] [PKT0x7A] Seeded rel_base_abs={estimated_base} "
+                                    f"from fallback (abs={npc_id >> 16}, idx={matched_idx})"
+                                )
+                        # Retry statue resolution with recovered template data and newly seeded base.
+                        statue_name, statue_source = _resolve_special_statue_name_with_source(
+                            npc_id,
+                            session.clientEntID,
+                            npc=npc,
+                            level_name=level_name,
+                            rel_base_abs=statue_rel_base_abs,
+                        )
+                    elif proximity_statue_name:
+                        statue_name = proximity_statue_name
+                        statue_source = "by_player_proximity"
+                        npc = None
+                        print(
+                            f"[{session.addr}] [PKT0x7A] Statue lock override after ambiguous fallback: "
+                            f"npc_id={npc_id}, matched_idx={matched_idx}, statue={statue_name}, "
+                            f"dist_sq={int(proximity_dist_sq or 0)}, level={level_name}"
+                        )
+                    else:
+                        if level_name in SPECIAL_STATUE_LEVELS and not proximity_regular_name:
+                            npc = None
+                            used_template_fallback = False
+                        print(
+                            f"[{session.addr}] [PKT0x7A] Ambiguous fallback ignored for rel-base seed: "
+                            f"npc_id={npc_id}, matched_idx={matched_idx}, level={level_name}"
+                        )
+
+    # Re-classify once after template fallback; this helper is the single source of truth.
+    entity_kind, npc_looks_like_statue, regular_name_hint = _classify_dialogue_entity_kind(
+        level_name,
+        npc_id,
+        npc,
+        client_ent_id=session.clientEntID,
+        rel_base_abs=rel_base_abs,
+        statue_name=statue_name,
+    )
+    if (
+        not statue_name
+        and proximity_regular_name
+        and (not proximity_statue_name or prefer_regular_proximity)
+        and entity_kind != "regular"
+        and (
+            not npc
+            or not _npc_looks_like_special_statue(npc)
+            or (abs_idx is not None and abs_idx not in statue_abs_slots)
+        )
+    ):
+        entity_kind = "regular"
+        regular_name_hint = proximity_regular_name
+
+    # Pin safety: pin key type must match classified entity kind.
+    if pinned_key:
+        pinned_is_statue = _is_special_statue_dialogue_key(pinned_key)
+        if pinned_is_statue != (entity_kind == "statue"):
+            _unpin_dialogue_key(session, level_name, npc_id)
+            pinned_key = None
+
+    # 3. Determine Dialogue Key (strict statue-only vs normal flow)
+    if statue_name and used_template_fallback and statue_source not in ("by_id", "by_rel_base", "by_rel_client", "by_template_character_name", "by_player_proximity"):
         statue_source = "by_fallback"
 
-    dialogue_key = pinned_key or statue_name
-    dialogue_source = "by_pin" if pinned_key else statue_source
+    dialogue_key = None
+    dialogue_source = None
 
-    if not dialogue_key:
-        dialogue_key = resolve_swamp_regular_npc_name(
-            level_name,
-            npc_id,
-            client_ent_id=session.clientEntID,
-            rel_base_abs=rel_base_abs,
-        )
-        if dialogue_key:
+    if entity_kind == "statue":
+        if pinned_key and _is_special_statue_dialogue_key(pinned_key):
+            dialogue_key = pinned_key
+            dialogue_source = "by_pin"
+        else:
+            dialogue_key = statue_name
+            dialogue_source = statue_source
+
+        # Fail-closed: never fall back statue interactions to regular NPC dialogue.
+        if not dialogue_key:
+            print(
+                f"[{session.addr}] [StatueLock] unresolved "
+                f"npc_id={npc_id}, abs_idx={abs_idx}, level={level_name}"
+            )
+            return
+    else:
+        if pinned_key:
+            dialogue_key = pinned_key
+            dialogue_source = "by_pin"
+        elif regular_name_hint:
+            dialogue_key = regular_name_hint
             dialogue_source = "regular_map"
-
-    if not dialogue_key and npc:
-        # Prio: character_name > name > entType
-        dialogue_key = _npc_character_name(npc) or _npc_display_name(npc)
-        if dialogue_key:
-            dialogue_source = "npc_template"
+        elif npc:
+            # Prio: character_name > name > entType
+            dialogue_key = _npc_character_name(npc) or _npc_display_name(npc)
+            if dialogue_key:
+                dialogue_source = "npc_template"
 
     # 4. Check Custom Dialogues
     if dialogue_key:
-        # First reliable match seeds level-relative base so remapped IDs stay stable.
-        rel_base_abs = _maybe_seed_level_rel_base(session, level_name, npc_id, dialogue_key) or rel_base_abs
+        aliased_dialogue_key = _alias_dialogue_key_for_level(level_name, dialogue_key)
+        if aliased_dialogue_key != dialogue_key:
+            original_key = dialogue_key
+            dialogue_key = aliased_dialogue_key
+            dialogue_source = f"{dialogue_source}+alias" if dialogue_source else "alias"
+            print(
+                f"[{session.addr}] [PKT0x7A] Dialogue key alias: "
+                f"npc_id={npc_id}, {original_key} -> {dialogue_key}, level={level_name}"
+            )
+
+        # Keep statue and regular NPC rel-base calibration isolated.
+        if _is_special_statue_dialogue_key(dialogue_key):
+            statue_rel_base_abs = _maybe_seed_statue_rel_base(
+                session, level_name, npc_id, dialogue_key
+            ) or statue_rel_base_abs
+        else:
+            rel_base_abs = _maybe_seed_level_rel_base(session, level_name, npc_id, dialogue_key) or rel_base_abs
 
         custom_entry = level_dialogues.get(dialogue_key)
         resolved_dialogue_key = dialogue_key
@@ -1035,12 +1550,18 @@ def handle_talk_to_npc(session, data):
             if dtype == "skit":
                 pkt = build_start_skit_packet(npc_id, did, mid)
                 session.conn.sendall(pkt)
-                print(f"[{session.addr}] [CustomDialog] {resolved_dialogue_key} -> Skit (0x7B)")
+                print(
+                    f"[{session.addr}] [CustomDialog] npc_id={npc_id}, "
+                    f"{resolved_dialogue_key} -> Skit (0x7B)"
+                )
                 return
             elif dtype == "bubble":
                 if text:
                     send_npc_dialog(session, npc_id, text)
-                    print(f"[{session.addr}] [CustomDialog] {resolved_dialogue_key} -> Bubble: {text}")
+                    print(
+                        f"[{session.addr}] [CustomDialog] npc_id={npc_id}, "
+                        f"{resolved_dialogue_key} -> Bubble: {text}"
+                    )
                     return
 
     if not npc:
