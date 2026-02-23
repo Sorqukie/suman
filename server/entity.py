@@ -299,16 +299,18 @@ def build_entity_dict(eid, char, props):
     Build a dictionary for Send_Entity_Data packet.
     Works for both joiner (new spawn) and existing entities.
     """
+    # Server-spawned NPC props use "name"; client-spawned use "ent_name".
+    npc_name = props.get("ent_name") or props.get("name", "")
     ent_dict = {
         "id": eid,
-        "name": char.get("name", props.get("ent_name", "")) if char else props.get("ent_name", ""),
+        "name": char.get("name", npc_name) if char else npc_name,
         "is_player": True if char else bool(props.get("is_player", False)),
-        "x": int(props.get("pos_x", 0)),
-        "y": int(props.get("pos_y", 0)),
-        "v": int(props.get("velocity_x", 0)),
+        "x": int(props.get("pos_x", props.get("x", 0))),
+        "y": int(props.get("pos_y", props.get("y", 0))),
+        "v": int(props.get("velocity_x", props.get("v", 0))),
         "team": int(props.get("team", 1)),
         "buffs": list(props.get("buffs", [])),
-        "facing_left": bool(props.get("b_left", False)),
+        "facing_left": bool(props.get("b_left", props.get("facing_left", False))),
     }
     if char:
         ent_dict.update({
@@ -328,6 +330,20 @@ def build_entity_dict(eid, char, props):
             "MasterClass": char.get("MasterClass", 0),
             "talents": build_talent_slots(char),
             "equippedMount": char.get("equippedMount", 0)
+        })
+    else:
+        # NPC-specific fields — propagate from server-spawned or client-spawned props
+        ent_dict.update({
+            "render_depth_offset": props.get("render_depth_offset", 0),
+            "cue_data": props.get("cue_data", {}),
+            "character_name": props.get("character_name", ""),
+            "DramaAnim": props.get("DramaAnim", ""),
+            "SleepAnim": props.get("SleepAnim", ""),
+            "summonerId": props.get("summonerId", 0),
+            "power_id": props.get("power_id", 0),
+            "entState": props.get("entState", props.get("ent_state", 0)),
+            "health_delta": props.get("health_delta", 0),
+            "noJumpAttack": props.get("noJumpAttack", False),
         })
 
     return ent_dict
@@ -588,8 +604,30 @@ def handle_entity_full_update(session, data):
         from combat import send_gear_to_self
         send_gear_to_self(session)
 
+        # Fire deferred TutorialDungeon room events now that the client is ready
+        if getattr(session, "deferred_tutorial_events", False):
+            session.deferred_tutorial_events = False
+            try:
+                from level_config import send_room_event_start
+                from globals import send_npc_dialog
+                send_room_event_start(session, 0, True)
+                send_room_event_start(session, 1, True)
+                # Find the IntroParrot entity ID dynamically instead of using the
+                # hardcoded JSON template ID (which gets replaced by allocate_entity_id).
+                level_map = GS.level_entities.get(session.current_level, {})
+                parrot_id = next(
+                    (eid for eid, ent in level_map.items()
+                     if ent.get("props", {}).get("name") == "IntroParrot"),
+                    None,
+                )
+                if parrot_id:
+                    send_npc_dialog(session, parrot_id,
+                                   "Squawk! Goblins! Goblins everywhere! Help Pecky!")
+                print(f"[{session.addr}] Fired deferred TutorialDungeon events")
+            except Exception as ex:
+                print(f"[{session.addr}] Error firing deferred tutorial events: {ex}")
 
-        # Broadcast THIS player’s spawn to others
+        # Broadcast THIS player's spawn to others
         char = next(
             (c for c in session.char_list if c.get("name") == session.current_character),
             None
@@ -607,6 +645,7 @@ def handle_entity_full_update(session, data):
                 ):
                     other.conn.sendall(framed)
                     #print(f"[JOIN] Broadcasted Send_Entity_Data for {ent_dict['name']} → {other.addr}")
+
 
 def ensure_level_npcs(level_name: str, force_reload: bool = False) -> None:
     try:
