@@ -355,6 +355,11 @@ def Player_Data_Packet(char: dict,
 
             state = mstate.get("state", Mission.const_213)
 
+            # Server uses state=3 for "turned in" but client only knows 0/1/2.
+            # Map state 3 → 2 (completed/claimed) for serialization.
+            if state >= Mission.const_72:
+                state = Mission.const_72
+
             # Second bit: ready vs. not-ready
             is_ready = (state == Mission.const_72)
             buf.write_method_11(1 if is_ready else 0, 1)
@@ -365,11 +370,13 @@ def Player_Data_Packet(char: dict,
                     buf.write_method_4(int(mstate.get("currCount", 0)))
             else:
                 # Third bit: 1 → READY (turn-in), 0 → CLAIMED (already collected)
-                # (client uses this to choose const_72 vs const_58)
-                is_turnin = 1 if state == Mission.const_72 else 0
+                # state=2 on server means "completed, ready to turn in" → READY
+                # state=3 on server means "already turned in" → CLAIMED
+                raw_state = mstate.get("state", Mission.const_213)
+                is_turnin = 1 if raw_state == Mission.const_72 else 0
                 buf.write_method_11(is_turnin, 1)
 
-                # Timed/Ranked extras — only if the *client’s* def has Time set (we mirror that here)
+                # Timed/Ranked extras — only if the *client's* def has Time set (we mirror that here)
                 if mdef["Time"]:
                     # Tier 1 to 7 is bronze tier 8 to 9 is silver tier 10 is gold tier
                     buf.write_method_11(int(mstate.get("Tier", 0)), class_119.const_228)

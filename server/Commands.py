@@ -222,6 +222,64 @@ LEVEL_DIALOGUE_KEY_ALIASES = {
 
 _LEVEL_NPC_TEMPLATE_CACHE = {}
 
+# Sequential-index NPC template map: template_idx → NPC dict
+# Unlike _LEVEL_NPC_TEMPLATE_CACHE (which uses raw_id >> 16 from JSON),
+# this uses the array index from the JSON file, matching client entity order.
+_LEVEL_NPC_SEQ_CACHE = {}
+
+def _get_level_npc_seq_map(level_name):
+    """Return {abs_idx: npc_dict} for all entities in a level template."""
+    if not level_name:
+        return {}
+    cached = _LEVEL_NPC_SEQ_CACHE.get(level_name)
+    if cached is not None:
+        return cached
+
+    world_npcs_dir = os.path.join(os.path.dirname(__file__), "world_npcs")
+    json_path = os.path.join(world_npcs_dir, f"{level_name}.json")
+    try:
+        with open(json_path, "r", encoding="utf-8") as f:
+            rows = json.load(f)
+    except Exception:
+        _LEVEL_NPC_SEQ_CACHE[level_name] = {}
+        return {}
+
+    seq_map = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        raw_id = row.get("id")
+        if not isinstance(raw_id, int) or raw_id <= 0:
+            continue
+        
+        abs_idx = raw_id >> 16
+        seq_map[abs_idx] = row
+
+    _LEVEL_NPC_SEQ_CACHE[level_name] = seq_map
+    return seq_map
+
+
+def _resolve_npc_by_seq_index(session, level_name, npc_id):
+    """
+    Resolve an NPC by looking up its abs_idx directly in the template map.
+    Returns (npc_dict_or_none, abs_idx_or_none).
+    """
+    seq_map = _get_level_npc_seq_map(level_name)
+    if not seq_map:
+        return None, None
+
+    abs_idx = npc_id >> 16
+    npc = seq_map.get(abs_idx)
+    
+    if npc:
+        return npc, abs_idx
+        
+    return None, None
+
+
+def _calibrate_npc_zone_offset(session, level_name, abs_idx, template_idx):
+    """(Deprecated) Zone offset is no longer needed as abs_idx matches directly."""
+    pass
 
 def _norm_dialog_key(value):
     return (value or "").replace(" ", "").replace("_", "").lower()
@@ -1447,7 +1505,37 @@ def handle_talk_to_npc(session, data):
                 f"npc_id={npc_id}, level={level_name} (clientEntID missing)"
             )
             return
-        if not statue_name and not pinned_key:
+
+        # --- Direct json-id lookup (reliable for non-swamp levels) ---
+        if not statue_name and not pinned_key and level_name not in SPECIAL_STATUE_LEVELS:
+            seq_npc, seq_idx = _resolve_npc_by_seq_index(session, level_name, npc_id)
+            if seq_npc:
+                npc = seq_npc
+                used_template_fallback = True
+                char_name = _npc_character_name(seq_npc) or seq_npc.get("name", "?")
+                print(
+                    f"[{session.addr}] [PKT0x7A] NPC direct-id resolve: "
+                    f"npc_id={npc_id}, abs_idx={npc_id >> 16}, template_idx={seq_idx}, "
+                    f"npc={char_name}, level={level_name}"
+                )
+            else:
+                # Fallback to old heuristic if not found by direct ID (should be rare)
+                fallback_npc_cal, matched_idx_cal = _resolve_npc_template_from_client_id(
+                    level_name,
+                    npc_id,
+                    client_ent_id=session.clientEntID,
+                    session=session,
+                )
+                if fallback_npc_cal:
+                    npc = fallback_npc_cal
+                    used_template_fallback = True
+                    print(
+                        f"[{session.addr}] [PKT0x7A] NPC template fallback (legacy): "
+                        f"npc_id={npc_id}, abs_idx={npc_id >> 16}, matched_idx={matched_idx_cal}, "
+                        f"level={level_name}"
+                    )
+
+        elif not statue_name and not pinned_key:
             fallback_npc, matched_idx = _resolve_npc_template_from_client_id(
                 level_name,
                 npc_id,
@@ -1684,6 +1772,19 @@ def handle_talk_to_npc(session, data):
     player_missions = char_data.get("missions", {})
 
     # Check mission matches
+    # Two-pass approach: collect best candidate first, then execute.
+    # Priority (lower number = higher priority):
+    #   1 = Offer (state=0, ContactName match)
+    #   2 = Return/Complete (state=1 or 2, ReturnName match)
+    #   3 = Active (state=1 or 2, ContactName match)
+    #   4 = Praise (state=3, ReturnName match)
+    #   5 = Praise (state=2, ContactName match — already completed, not yet returned)
+    best_priority = 99
+    best_mid = None
+    best_mdata = None
+    best_dialogue_id = 0
+    best_match_type = None  # "contact" or "return"
+
     for mid_str, mdata in player_missions.items():
         try:
             mid = int(mid_str)
@@ -1709,92 +1810,111 @@ def handle_talk_to_npc(session, data):
                 ret = npc_type_norm
 
         # Mission state
-        state = mdata.get("state", 0)  # 0=not accepted, 1=active, 2=completed
+        state = mdata.get("state", 0)  # 0=not accepted, 1=active, 2=completed, 3=turned in
 
-        # Match: Offering the mission
+        # Match: Offering the mission (highest priority)
         if npc_type_norm == contact:
             if state == 0:
-                dialogue_id = 2  # OfferText
-                mission_id = mid
-
-                # Auto-accept the mission
-                mdata["state"] = 1
-                save_characters(session.user_id, session.char_list)
-                
-                # Send 0x85 MISSION_ADDED
-                bb_add = BitBuffer()
-                bb_add.write_method_4(mid)
-                bb_add.write_method_11(1, 1) # IsDungeon flag
-                body_add = bb_add.to_bytes()
-                pkt_add = struct.pack(">HH", 0x85, len(body_add)) + body_add
-                session.conn.sendall(pkt_add)
-                
-                print(f"[Mission] Player auto-accepted mission {mid}")
-                break
+                prio = 1
+                did = 2  # OfferText
+                if prio < best_priority:
+                    best_priority = prio
+                    best_mid = mid
+                    best_mdata = mdata
+                    best_dialogue_id = did
+                    best_match_type = "contact_offer"
             elif state == 1:
-                dialogue_id = 3  # ActiveText
-                mission_id = mid
-                break
+                prio = 3
+                did = 3  # ActiveText
+                if prio < best_priority:
+                    best_priority = prio
+                    best_mid = mid
+                    best_mdata = mdata
+                    best_dialogue_id = did
+                    best_match_type = "contact_active"
             elif state == 2:
-                dialogue_id = 5  # PraiseText
-                mission_id = mid
-                break
+                prio = 5
+                did = 5  # PraiseText
+                if prio < best_priority:
+                    best_priority = prio
+                    best_mid = mid
+                    best_mdata = mdata
+                    best_dialogue_id = did
+                    best_match_type = "contact_praise"
 
         # Returning the mission
         if npc_type_norm == ret:
             if state == 1:
-                # If CompleteCount is 0, they don't need to kill things, just talk to complete
-                m_def = get_mission_def(mid)
-                req_count = int(m_def.get("highscore", 1)) # highscore maps to CompleteCount
-                if req_count <= 0:
-                    # Automatically complete and return it
-                    mdata["state"] = 3 # Turned in
-                    
-                    dialogue_id = 4 # ReturnText
-                    mission_id = mid
-                    
-                    # Grant Rewards
-                    exp_reward_type = m_def.get("expreward")
-                    if exp_reward_type == "M":
-                        from globals import send_xp_reward
-                        send_xp_reward(session, session.current_char_dict.get("level", 1) * 10)
-                    elif exp_reward_type == "L":
-                        from globals import send_xp_reward
-                        send_xp_reward(session, session.current_char_dict.get("level", 1) * 20)
-                        
-                    gold_reward_type = m_def.get("goldreward")
-                    if gold_reward_type == "M":
-                        from globals import send_gold_reward
-                        send_gold_reward(session, session.current_char_dict.get("level", 1) * 5)
-                    elif gold_reward_type == "L":
-                        from globals import send_gold_reward
-                        send_gold_reward(session, session.current_char_dict.get("level", 1) * 10)
-                    
-                    save_characters(session.user_id, session.char_list)
-                    
-                    # Send Mission Complete Packet!
-                    bb_comp = BitBuffer()
-                    bb_comp.write_method_4(mid)
-                    bb_comp.write_method_11(0, 1) # IsDungeon completion flag
-                    body_comp = bb_comp.to_bytes()
-                    pkt_comp = struct.pack(">HH", 0x84, len(body_comp)) + body_comp
-                    session.conn.sendall(pkt_comp)
-                    
-                    print(f"[Mission] Player completed Talk-to-NPC mission {mid}")
-                    break
-                else:
-                    dialogue_id = 3  # ActiveText (Still needs objectives)
-                    mission_id = mid
-                    break
+                prio = 2
+                did = None  # Will be resolved below based on CompleteCount
+                if prio < best_priority:
+                    best_priority = prio
+                    best_mid = mid
+                    best_mdata = mdata
+                    best_dialogue_id = did
+                    best_match_type = "return_active"
             elif state == 2:
-                dialogue_id = 4  # ReturnText - They finished the objective, are returning it!
-                mission_id = mid
-                
-                # They turn it in.
+                prio = 2
+                did = 4  # ReturnText
+                if prio < best_priority:
+                    best_priority = prio
+                    best_mid = mid
+                    best_mdata = mdata
+                    best_dialogue_id = did
+                    best_match_type = "return_complete"
+            elif state == 3:
+                prio = 4
+                did = 5  # PraiseText
+                if prio < best_priority:
+                    best_priority = prio
+                    best_mid = mid
+                    best_mdata = mdata
+                    best_dialogue_id = did
+                    best_match_type = "return_praise"
+
+    # Execute the best match
+    if best_mid is not None and best_match_type:
+        mid = best_mid
+        mdata = best_mdata
+        mission_id = mid
+
+        if best_match_type == "contact_offer":
+            dialogue_id = 2  # OfferText
+
+            # Auto-accept the mission
+            mdata["state"] = 1
+            save_characters(session.user_id, session.char_list)
+            
+            # Send 0x85 MISSION_ADDED
+            m_def = get_mission_def(mid)
+            is_dungeon = 1 if m_def and m_def.get("Dungeon") else 0
+            
+            bb_add = BitBuffer()
+            bb_add.write_method_4(mid)
+            bb_add.write_method_11(is_dungeon, 1) # IsDungeon flag
+            body_add = bb_add.to_bytes()
+            pkt_add = struct.pack(">HH", 0x85, len(body_add)) + body_add
+            session.conn.sendall(pkt_add)
+            
+            print(f"[Mission] Player auto-accepted mission {mid}")
+
+        elif best_match_type == "contact_active":
+            dialogue_id = 3  # ActiveText
+
+        elif best_match_type == "contact_praise":
+            dialogue_id = 5  # PraiseText
+
+        elif best_match_type == "return_active":
+            # If CompleteCount is 0, they don't need to kill things, just talk to complete
+            m_def = get_mission_def(mid)
+            req_count = int(m_def.get("highscore", 1)) # highscore maps to CompleteCount
+            if req_count <= 0:
+                # Automatically complete and return it
                 mdata["state"] = 3 # Turned in
                 
+                dialogue_id = 4 # ReturnText
+                
                 # Grant Rewards
-                m_def = get_mission_def(mid)
                 exp_reward_type = m_def.get("expreward")
                 if exp_reward_type == "M":
                     from globals import send_xp_reward
@@ -1813,7 +1933,7 @@ def handle_talk_to_npc(session, data):
                 
                 save_characters(session.user_id, session.char_list)
                 
-                # Send Complete Packet
+                # Send Mission Complete Packet!
                 bb_comp = BitBuffer()
                 bb_comp.write_method_4(mid)
                 bb_comp.write_method_11(0, 1) # IsDungeon completion flag
@@ -1821,12 +1941,48 @@ def handle_talk_to_npc(session, data):
                 pkt_comp = struct.pack(">HH", 0x84, len(body_comp)) + body_comp
                 session.conn.sendall(pkt_comp)
                 
-                print(f"[Mission] Player returned and completed objective mission {mid}")
-                break
-            elif state == 3:
-                dialogue_id = 5 # PraiseText once it's fully done
-                mission_id = mid
-                break
+                print(f"[Mission] Player completed Talk-to-NPC mission {mid}")
+            else:
+                dialogue_id = 3  # ActiveText (Still needs objectives)
+
+        elif best_match_type == "return_complete":
+            dialogue_id = 4  # ReturnText - They finished the objective, are returning it!
+            
+            # They turn it in.
+            mdata["state"] = 3 # Turned in
+            
+            # Grant Rewards
+            m_def = get_mission_def(mid)
+            exp_reward_type = m_def.get("expreward")
+            if exp_reward_type == "M":
+                from globals import send_xp_reward
+                send_xp_reward(session, session.current_char_dict.get("level", 1) * 10)
+            elif exp_reward_type == "L":
+                from globals import send_xp_reward
+                send_xp_reward(session, session.current_char_dict.get("level", 1) * 20)
+                
+            gold_reward_type = m_def.get("goldreward")
+            if gold_reward_type == "M":
+                from globals import send_gold_reward
+                send_gold_reward(session, session.current_char_dict.get("level", 1) * 5)
+            elif gold_reward_type == "L":
+                from globals import send_gold_reward
+                send_gold_reward(session, session.current_char_dict.get("level", 1) * 10)
+            
+            save_characters(session.user_id, session.char_list)
+            
+            # Send Complete Packet
+            bb_comp = BitBuffer()
+            bb_comp.write_method_4(mid)
+            bb_comp.write_method_11(0, 1) # IsDungeon completion flag
+            body_comp = bb_comp.to_bytes()
+            pkt_comp = struct.pack(">HH", 0x84, len(body_comp)) + body_comp
+            session.conn.sendall(pkt_comp)
+            
+            print(f"[Mission] Player returned and completed objective mission {mid}")
+
+        elif best_match_type == "return_praise":
+            dialogue_id = 5 # PraiseText once it's fully done
 
     # Fallback: Bubble Chat if no mission dialogue is triggered
     if dialogue_id == 0:
@@ -2692,8 +2848,7 @@ def handle_grant_reward(session, data):
              precise_xp = calculate_npc_exp(ent_name_lookup, ent_level)
              if precise_gold > 0 or precise_xp > 0:
                  ent_data_found = True
-                 if exp <= 1:
-                     exp = precise_xp
+                 exp = precise_xp  # Always use server-calculated XP
                  gold = precise_gold
                  
                  # Recalculate Item Drops based on real data
@@ -2724,8 +2879,15 @@ def handle_grant_reward(session, data):
             
             # XP: keep client XP if it's reasonable, otherwise scale from dungeon level
             if exp <= 1:
-                calc_xp = 50 + (dungeon_level * 15)
-                exp = int(calc_xp * random.uniform(0.8, 1.2))
+                from level_config import is_dungeon_level
+                if is_dungeon_level(session.current_level):
+                    calc_xp = 50 + (dungeon_level * 15)
+                    exp = int(calc_xp * random.uniform(0.8, 1.2))
+                else:
+                    # Overworld: use the EXP table directly with zone level
+                    from game_data import MONSTER_EXP_TABLE
+                    idx = max(0, min(dungeon_level, len(MONSTER_EXP_TABLE) - 1))
+                    exp = max(1, MONSTER_EXP_TABLE[idx])
             
             # 10% chance for gear
             if random.random() < 0.10:
@@ -2766,13 +2928,13 @@ def handle_grant_reward(session, data):
     # APPLY XP REWARD (Critical for client-side mobs)
     # ---------------------------------------------------------
     if exp > 0:
-        # Server-side XP recalculation: don't trust client-reported XP
+        # Server-side XP recalculation: always use authoritative server XP
         from game_data import calculate_npc_exp
         if ent_name:
             npc_level = int(ent_type_data.get("Level", "1"))
             server_xp = calculate_npc_exp(ent_name, npc_level)
             if server_xp > 0:
-                exp = min(exp, server_xp)  # Cap at server-calculated value
+                exp = server_xp  # Always use authoritative server XP
         
         # 1. Send XP Packet to Client
         from globals import send_xp_reward
