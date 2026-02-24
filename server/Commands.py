@@ -6,7 +6,7 @@ import re
 import time
 
 from bitreader import BitReader
-from constants import GearType, class_3, PowerType, Game, class_119, PET_TYPES, get_egg_id, Entity
+from constants import GearType, class_3, PowerType, Game, class_119, PET_TYPES, get_egg_id, Entity, Mission
 from BitBuffer import BitBuffer
 from globals import build_start_skit_packet
 from missions import get_mission_extra
@@ -291,6 +291,145 @@ QUEST_MISSION_NAMED_DIALOG_TEMPLATES = [
     "{name} says the board has new details after recent progress.",
     "{name} says returning to the quest giver is mandatory.",
 ]
+
+
+# ── Mission runtime helpers (Newbie Road chain) ──
+
+EARLY_STORY_MISSION_IDS = set(range(1, 9))  # DefendTheShip .. DeliverToSwamp
+
+
+def _get_char_missions(char: dict) -> dict:
+    missions = char.get("missions")
+    if not isinstance(missions, dict):
+        missions = {}
+        char["missions"] = missions
+    return missions
+
+
+def _get_mission_state(char: dict, mission_id: int) -> int:
+    missions = _get_char_missions(char)
+    m = missions.get(str(mission_id)) or {}
+    try:
+        return int(m.get("state", Mission.const_213))
+    except Exception:
+        return Mission.const_213
+
+
+def _set_mission_state(
+    char: dict,
+    mission_id: int,
+    state: int,
+    curr_count: int | None = None,
+    tier: int | None = None,
+    highscore: int | None = None,
+    time_value: int | None = None,
+) -> None:
+    missions = _get_char_missions(char)
+    m = missions.setdefault(str(mission_id), {})
+    m["state"] = int(state)
+    if curr_count is not None:
+        m["currCount"] = int(curr_count)
+    if tier is not None:
+        m["Tier"] = int(tier)
+    if highscore is not None:
+        m["highscore"] = int(highscore)
+    if time_value is not None:
+        m["Time"] = int(time_value)
+
+
+def _is_mission_completed(char: dict, mission_id: int) -> bool:
+    return _get_mission_state(char, mission_id) == Mission.const_72
+
+
+def _get_mission_prereq_ids(mission_id: int) -> list[int]:
+    """
+    Return prerequisite mission IDs for the given mission, based on
+    MissionTypes.json's PreReqMissions field (comma/space separated names or IDs).
+    """
+    extra = get_mission_extra(mission_id) or {}
+    raw = extra.get("PreReqMissions")
+    if not raw:
+        return []
+
+    parts = str(raw).replace(";", ",").split(",")
+    ids: list[int] = []
+    for part in parts:
+        token = part.strip()
+        if not token:
+            continue
+        # Allow both numeric IDs and MissionName strings.
+        try:
+            mid = int(token)
+            if mid > 0:
+                ids.append(mid)
+            continue
+        except Exception:
+            pass
+
+        # Fallback: resolve by MissionName via a small one-shot scan of MissionTypes.json.
+        # To avoid tight coupling with missions internals, look up by MissionName ad‑hoc.
+        # This is only used for a tiny number of early-story missions.
+        try:
+            mission_file = os.path.join(os.path.dirname(__file__), "data", "MissionTypes.json")
+            with open(mission_file, "r", encoding="utf-8") as f:
+                rows = json.load(f)
+        except Exception:
+            continue
+
+        token_lower = token.strip().lower()
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            if str(row.get("MissionName", "")).strip().lower() == token_lower:
+                try:
+                    mid = int(row.get("MissionID", 0))
+                except Exception:
+                    mid = 0
+                if mid > 0:
+                    ids.append(mid)
+                break
+
+    # Deduplicate while preserving order
+    seen = set()
+    result = []
+    for mid in ids:
+        if mid not in seen:
+            seen.add(mid)
+            result.append(mid)
+    return result
+
+
+def _can_start_mission(char: dict, mission_id: int) -> bool:
+    """
+    Check whether all prerequisite missions (if any) are completed.
+    Currently scoped to the early Newbie Road story chain (IDs 1–8).
+    """
+    if mission_id not in EARLY_STORY_MISSION_IDS:
+        return True
+    prereqs = _get_mission_prereq_ids(mission_id)
+    if not prereqs:
+        return True
+    for mid in prereqs:
+        if not _is_mission_completed(char, mid):
+            return False
+    return True
+
+
+def _persist_char_missions(session, char: dict) -> None:
+    """
+    Persist mission changes for the active character back into the
+    session.char_list and save to disk.
+    """
+    active_name = char.get("name")
+    if not active_name:
+        return
+    for c in session.char_list:
+        if c.get("name") == active_name:
+            c.update(char)
+            break
+    session.current_char_dict = char
+    if getattr(session, "user_id", None) is not None:
+        save_characters(session.user_id, session.char_list)
 
 def _build_mission_npc_keys():
     mission_file = os.path.join(os.path.dirname(__file__), "data", "MissionTypes.json")
@@ -893,6 +1032,14 @@ def _get_level_index_map(level_name):
         return None
 
     exact = LEVEL_INTERACTABLE_INDEX_MAPS.get(normalized)
+
+    # HARDCODED OVERRIDES FOR CLIENT SWF ENTITY INDICES
+    # The client SWF has Captain Fink at index 29 in NewbieRoad (ID 1919371)
+    if normalized == "newbieroad":
+        if exact is None:
+            exact = {}
+        exact[29] = "captainfink"
+
     if exact:
         return exact
 
@@ -1056,7 +1203,41 @@ def handle_set_level_complete(session, data):
         # Fallback to client-reported values
         actual_kills = pkt_required_kills - pkt_remaining_kills
 
-    # Send dungeon completion with actual values from client
+    # Check for any active mission that relies on this dungeon to complete
+    char = session.current_char_dict or {}
+    player_missions = char.get("missions", {})
+    from globals import send_mission_complete
+    
+    completed_mission_id = None
+    for mid_str, mdata in player_missions.items():
+        if mdata.get("state") == Mission.const_58:  # In progress
+            try:
+                mid = int(mid_str)
+            except:
+                continue
+            
+            # Use get_mission_def to check if this mission's Dungeon matches
+            from missions import get_mission_def
+            mdef = get_mission_def(mid)
+            if mdef.get("Dungeon") == session.current_level:
+                # Complete the dungeon mission
+                _set_mission_state(char, mid, Mission.const_72)
+                _persist_char_missions(session, char)
+                completed_mission_id = mid
+                send_mission_complete(session, mid)
+                break
+
+    if completed_mission_id is not None:
+        # Send 0x84 (Mission Complete UI) for the dungeon mission
+        bb = BitBuffer()
+        bb.write_method_4(completed_mission_id)
+        bb.write_method_11(True) # true if this is a dungeon
+        bb.write_method_6(pkt_level_width_score or 3, 4) # Stars
+        bb.write_method_4(pkt_bonus_score_total) # Dungeon score
+        payload = bb.to_bytes()
+        session.conn.sendall(struct.pack(">HH", 0x84, len(payload)) + payload)
+    
+    # Always send dungeon completion with actual values from client
     send_dummy_level_complete(
         session,
         kills=actual_kills,
@@ -1406,17 +1587,30 @@ def handle_talk_to_npc(session, data):
     dialogue_id = 0
     mission_id = 0
 
-    # Player mission data
+    # Highest priority state discovered so far
+    # Priorities: 4 (Return Text), 3 (Active Text), 2 (Offer Text), 1 (Praise Text), 0 (None)
+    highest_priority = 0
+    
     char_data = session.current_char_dict or {}
-    player_missions = char_data.get("missions", {})
+    
+    # We must import to get the total number of missions to evaluate
+    from missions import get_total_mission_defs
+    total_missions = get_total_mission_defs()
 
-    # Check mission matches
-    for mid_str, mdata in player_missions.items():
-        try:
-            mid = int(mid_str)
-        except:
-            continue
+    # For mission matching, we need to handle aliases where the SWF entType 
+    # doesn't match the MissionTypes.json ContactName/ReturnName.
+    MISSION_NPC_ALIASES = {
+        "mayorristas": "nrmayor01",
+        "mayor": "nrmayor01",
+        "anna": "nranna03",
+        "pecky": "nrpecky",
+        "captainfink": "nrcaptfink",
+        "fink": "nrcaptfink",
+    }
+    mission_npc_norm = MISSION_NPC_ALIASES.get(npc_type_norm, npc_type_norm)
 
+    # Pass over all missions (not just accepted ones)
+    for mid in range(1, total_missions + 1):
         mextra = get_mission_extra(mid)
         if not mextra:
             continue
@@ -1426,42 +1620,65 @@ def handle_talk_to_npc(session, data):
         ret     = norm(mextra.get("ReturnName"))
 
         # Normalize them BEFORE matching (auto-map via character_name)
-        if contact and contact != npc_type_norm:
+        if contact and contact != mission_npc_norm:
             # Allow character_name to solve mismatches
             if norm(mextra.get("ContactName")) == norm(npc.get("character_name")):
-                contact = npc_type_norm
-        if ret and ret != npc_type_norm:
+                contact = mission_npc_norm
+        if ret and ret != mission_npc_norm:
             if norm(mextra.get("ReturnName")) == norm(npc.get("character_name")):
-                ret = npc_type_norm
+                ret = mission_npc_norm
 
-        # Mission state
-        state = mdata.get("state", 0)  # 0=not accepted, 1=active, 2=completed
+        # Mission state (0=not accepted, 1=active, 2=completed)
+        state = _get_mission_state(char_data, mid)
 
-        # Match: Offering the mission
-        if npc_type_norm == contact:
-            if state == 0:
-                dialogue_id = 2  # OfferText
-                mission_id = 0
-                break
-            elif state == 1:
-                dialogue_id = 3  # ActiveText
-                mission_id = mid
-                break
-            elif state == 2:
-                dialogue_id = 5  # PraiseText
-                mission_id = mid
-                break
-
-        # Returning the mission
-        if npc_type_norm == ret:
-            if state == 1:
+        # Match: Returning the mission (Highest priority: 4)
+        if mission_npc_norm == ret and state == 1:
+            if highest_priority < 4:
+                highest_priority = 4
                 dialogue_id = 4  # ReturnText
                 mission_id = mid
-                break
-            elif state == 2:
+        
+        # Match: Active/In Progress (Priority: 3)
+        if mission_npc_norm == contact and state == 1:
+            if highest_priority < 3:
+                highest_priority = 3
+                dialogue_id = 3  # ActiveText
+                mission_id = mid
+
+        # Match: Offering the mission (Priority: 2)
+        if mission_npc_norm == contact and state == 0:
+            if highest_priority < 2:
+                # IMPORTANT: We must NOT set mission_id = 0 here. 
+                # We need the mission_id so the auto-accept hook below works.
+                highest_priority = 2
+                dialogue_id = 2  # OfferText
+                mission_id = mid
+
+        # Match: Completed/Praise (Priority: 1)
+        if (mission_npc_norm == contact or mission_npc_norm == ret) and state == 2:
+            if highest_priority < 1:
+                highest_priority = 1
                 dialogue_id = 5  # PraiseText
                 mission_id = mid
-                break
+
+    # Mission-side state updates for early Newbie Road story chain
+    if dialogue_id != 0 and mission_id and mission_id in EARLY_STORY_MISSION_IDS:
+        char = session.current_char_dict or {}
+        current_state = _get_mission_state(char, mission_id)
+        from globals import send_mission_added, send_mission_complete
+
+        # Accept mission on first OfferText
+        if dialogue_id == 2 and current_state == Mission.const_213:
+            if _can_start_mission(char, mission_id):
+                _set_mission_state(char, mission_id, Mission.const_58, curr_count=0)
+                _persist_char_missions(session, char)
+                send_mission_added(session, mission_id)
+
+        # Turn in mission on ReturnText
+        elif dialogue_id == 4 and current_state == Mission.const_58:
+            _set_mission_state(char, mission_id, Mission.const_72)
+            _persist_char_missions(session, char)
+            send_mission_complete(session, mission_id)
 
     # Fallback: Bubble Chat if no mission dialogue is triggered
     if dialogue_id == 0:

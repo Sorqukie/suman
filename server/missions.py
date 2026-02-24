@@ -55,12 +55,16 @@ def load_mission_defs(path: str = "data/MissionTypes.json") -> None:
         }
 
         extra[mid] = {
-            "ContactName": row.get("ContactName"),
-            "ReturnName":  row.get("ReturnName"),
-            "OfferText":   row.get("OfferText"),
-            "ActiveText":  row.get("ActiveText"),
-            "ReturnText":  row.get("ReturnText"),
-            "PraiseText":  row.get("PraiseText"),
+            "ContactName":    row.get("ContactName"),
+            "ReturnName":     row.get("ReturnName"),
+            "OfferText":      row.get("OfferText"),
+            "ActiveText":     row.get("ActiveText"),
+            "ReturnText":     row.get("ReturnText"),
+            "PraiseText":     row.get("PraiseText"),
+            # Raw prerequisite mission string (e.g. "RescueAnna,SlayTheDragon")
+            # Kept here so runtime helpers can resolve story chains without
+            # reparsing MissionTypes.json.
+            "PreReqMissions": row.get("PreReqMissions"),
         }
 
         if mid > max_id:
