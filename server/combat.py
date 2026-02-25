@@ -513,7 +513,13 @@ def handle_power_hit(session, data):
                 save_characters(session.user_id, session.char_list)
             
             # Calculate HP gain for globe
-            player_max_hp = getattr(session, "authoritative_max_hp", 100)
+            player_max_hp = int(getattr(session, "authoritative_max_hp", 100) or 100)
+            if player_max_hp <= 0:
+                player_max_hp = 100
+            if getattr(session, "max_hp_sync_level", None) != getattr(session, "current_level", None):
+                current_hp_guess = int(getattr(session, "authoritative_current_hp", player_max_hp) or player_max_hp)
+                if current_hp_guess > 0:
+                    player_max_hp = max(100, min(player_max_hp, current_hp_guess))
             ent_type_for_rank = get_ent_type(ent_name)
             rank = ent_type_for_rank.get("EntRank", "Minion") if ent_type_for_rank else "Minion"
             

@@ -528,6 +528,17 @@ def send_hp_update(session, entity_id, delta):
     pkt = struct.pack(">HH", 0x3A, len(payload)) + payload
     session.conn.sendall(pkt)
 
+def send_entity_heal(session, entity_id, amount):
+    heal_amount = int(amount)
+    if heal_amount <= 0:
+        return
+    bb = BitBuffer()
+    bb.write_method_4(entity_id)
+    bb.write_method_4(heal_amount)
+    payload = bb.to_bytes()
+    pkt = struct.pack(">HH", 0x3B, len(payload)) + payload
+    session.conn.sendall(pkt)
+
 
 def send_xp_reward(session, xp_amount: int):
     bb = BitBuffer()
@@ -703,4 +714,3 @@ def send_room_boss_info(session, boss_id, boss_name):
              other.conn.sendall(pkt)
     
     print(f"[BOSS UI] Sent 0xAC for {boss_name} ({boss_id}) in {level}")
-

@@ -3,6 +3,7 @@ import os
 import struct
 import random
 import re
+import threading
 import time
 
 from bitreader import BitReader
@@ -11,7 +12,7 @@ from BitBuffer import BitBuffer
 from globals import build_start_skit_packet
 from missions import get_mission_extra
 from accounts import save_characters
-from globals import send_gold_reward, send_gear_reward, send_hp_update, send_material_reward, GS, send_npc_dialog, send_consumable_reward, send_charm_reward, send_mount_reward, send_dye_reward, send_new_pet_packet, get_npc_props
+from globals import send_gold_reward, send_gear_reward, send_hp_update, send_entity_heal, send_material_reward, GS, send_npc_dialog, send_consumable_reward, send_charm_reward, send_mount_reward, send_dye_reward, send_new_pet_packet, get_npc_props
 from game_data import get_random_gear_id
 from data.npc_chats import NPC_CHATS
 
@@ -584,6 +585,204 @@ def _canonical_story_npc_key(value):
 
 def _norm_identity_name(value):
     return re.sub(r"[^a-z0-9]+", "", str(value or "").strip().lower())
+
+def _mark_max_hp_sync(session):
+    session.max_hp_sync_level = getattr(session, "current_level", None)
+    session.max_hp_sync_ts = time.time()
+
+def _has_max_hp_sync_for_current_level(session):
+    current_level = getattr(session, "current_level", None)
+    synced_level = getattr(session, "max_hp_sync_level", None)
+    return bool(current_level and synced_level == current_level)
+
+def _request_client_combat_stats_sync(session):
+    if not session or not getattr(session, "conn", None):
+        return
+    bb = BitBuffer()
+    bb.write_method_6(0, Game.const_794)
+    bb.write_method_4(0)
+    payload = bb.to_bytes()
+    packet = struct.pack(">HH", 0xFB, len(payload)) + payload
+    try:
+        session.conn.sendall(packet)
+    except OSError:
+        return
+
+def _request_client_hp_report(session, reason=0):
+    if not session or not getattr(session, "conn", None):
+        return
+    bb = BitBuffer()
+    bb.write_method_6(int(reason), Game.const_390)
+    payload = bb.to_bytes()
+    packet = struct.pack(">HH", 0xF9, len(payload)) + payload
+    try:
+        session.conn.sendall(packet)
+    except OSError:
+        return
+
+def _resolve_active_player_entity_id(session):
+    entities = getattr(session, "entities", None)
+    current_name_norm = _norm_identity_name(getattr(session, "current_character", None))
+    client_ent_id = getattr(session, "clientEntID", None)
+
+    if isinstance(client_ent_id, int) and client_ent_id > 0 and isinstance(entities, dict):
+        ent = entities.get(client_ent_id)
+        if isinstance(ent, dict):
+            ent_name_norm = _norm_identity_name(ent.get("ent_name") or ent.get("name"))
+            if not current_name_norm or ent_name_norm == current_name_norm:
+                return client_ent_id
+
+    if isinstance(entities, dict):
+        for eid, ent in entities.items():
+            if not isinstance(eid, int) or not isinstance(ent, dict):
+                continue
+            if not ent.get("is_player"):
+                continue
+            ent_name_norm = _norm_identity_name(ent.get("ent_name") or ent.get("name"))
+            if current_name_norm and ent_name_norm != current_name_norm:
+                continue
+            session.clientEntID = eid
+            return eid
+
+    return client_ent_id if isinstance(client_ent_id, int) and client_ent_id > 0 else None
+
+def _resolve_authoritative_hp_state(session):
+    ent = None
+    client_ent_id = _resolve_active_player_entity_id(session)
+    if client_ent_id is not None:
+        ent = session.entities.get(client_ent_id)
+        if not isinstance(ent, dict):
+            ent = None
+
+    max_hp = getattr(session, "authoritative_max_hp", None)
+    if max_hp is None and ent is not None:
+        max_hp = ent.get("max_hp", None)
+    max_hp = int(max_hp) if max_hp is not None else 100
+    if max_hp <= 0:
+        max_hp = 100
+
+    current_hp = getattr(session, "authoritative_current_hp", None)
+    if current_hp is None:
+        if ent is not None and "hp" in ent:
+            current_hp = int(ent.get("hp", max_hp))
+        else:
+            current_hp = max_hp
+    current_hp = min(max(0, int(current_hp)), max_hp)
+    return max_hp, current_hp, ent
+
+def _send_player_hp_update(session, delta):
+    try:
+        amount = int(delta)
+    except Exception:
+        return False
+    if amount == 0:
+        return False
+
+    entity_id = _resolve_active_player_entity_id(session)
+    if entity_id is None:
+        print(f"[HP Sync] Failed to resolve active player entity for HP update delta={amount}.")
+        return False
+
+    if amount > 0:
+        # 0x3B drives the same HP update path but shows local green heal floater text.
+        send_entity_heal(session, entity_id, amount)
+    else:
+        send_hp_update(session, entity_id, amount)
+    session.last_server_hp_adjust_ts = time.time()
+    session.last_server_hp_adjust_delta = amount
+    return True
+
+def _get_recent_client_hp(session, max_age_sec=2.5):
+    try:
+        reported_hp = int(getattr(session, "last_client_hp_report_value", -1))
+    except Exception:
+        return None
+    if reported_hp < 0:
+        return None
+
+    ts = getattr(session, "last_client_hp_report_ts", None)
+    try:
+        report_ts = float(ts)
+        age = time.time() - report_ts
+    except Exception:
+        return None
+    if age < 0 or age > float(max_age_sec):
+        return None
+
+    # Ignore client reports older than the last server-side HP delta packet;
+    # using them can double-apply orb heals.
+    try:
+        last_adjust_ts = float(getattr(session, "last_server_hp_adjust_ts", 0.0) or 0.0)
+    except Exception:
+        last_adjust_ts = 0.0
+    if report_ts <= (last_adjust_ts + 0.005):
+        return None
+
+    return reported_hp
+
+def _schedule_pending_orb_hp_report_retries(session, pending_token):
+    def _worker():
+        # Client can throttle consecutive 0xF9-triggered reports for a short window.
+        # Retry a few times while this pending orb is still active.
+        for delay in (0.35, 0.90, 1.80):
+            time.sleep(delay)
+            if not getattr(session, "running", False):
+                return
+            pending = getattr(session, "pending_orb_heal", None)
+            if not isinstance(pending, dict) or pending.get("token") != pending_token:
+                return
+            expires_at = float(pending.get("expires_at", 0.0) or 0.0)
+            if time.time() > expires_at:
+                return
+            _request_client_hp_report(session, reason=1)
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+def _queue_pending_orb_heal(session, amount, *, wait_for_max_sync=False, picked_at_full=False):
+    now = time.time()
+    current_level = getattr(session, "current_level", None)
+    existing = getattr(session, "pending_orb_heal", None)
+    created_new = False
+
+    if (
+        isinstance(existing, dict)
+        and existing.get("level") == current_level
+        and now <= float(existing.get("expires_at", 0.0) or 0.0)
+    ):
+        entries = existing.setdefault("entries", [])
+        entries.append({
+            "amount": int(amount),
+            "queued_at": now,
+            "picked_at_full": bool(picked_at_full),
+        })
+        existing["amount"] = int(existing.get("amount", 0) or 0) + int(amount)
+        existing["picked_at_full"] = bool(existing.get("picked_at_full", False) or picked_at_full)
+        existing["wait_for_max_sync"] = bool(existing.get("wait_for_max_sync", False) or wait_for_max_sync)
+        existing["expires_at"] = now + 6.0
+        pending_token = int(existing.get("token", 0) or 0)
+    else:
+        created_new = True
+        pending_token = int(time.time_ns() & 0x7FFFFFFF)
+        session.pending_orb_heal = {
+            "token": pending_token,
+            "entries": [{
+                "amount": int(amount),
+                "queued_at": now,
+                "picked_at_full": bool(picked_at_full),
+            }],
+            "amount": int(amount),
+            "queued_at": now,
+            "expires_at": now + 6.0,
+            "wait_for_max_sync": bool(wait_for_max_sync),
+            "picked_at_full": bool(picked_at_full),
+            "level": current_level,
+        }
+
+    if wait_for_max_sync:
+        _request_client_combat_stats_sync(session)
+    _request_client_hp_report(session)
+    if created_new:
+        _schedule_pending_orb_hp_report_retries(session, pending_token)
 
 def _level_cache_key(level_name):
     return (level_name or "").strip().lower()
@@ -1291,6 +1490,7 @@ def handle_send_combat_stats(session, data):
     # Sync with player entity
     ent = session.entities.get(session.clientEntID)
     session.authoritative_max_hp = max_hp # Store on session for persistence across level loads
+    _mark_max_hp_sync(session)
 
     print(f"[HP Sync] Stats from client: melee={melee_damage}, magic={magic_damage}, max_hp={max_hp}, rev={stat_rev}")
     
@@ -1313,6 +1513,10 @@ def handle_send_combat_stats(session, data):
             session.authoritative_current_hp = max_hp
         else:
             session.authoritative_current_hp = min(max(0, int(prev_hp)), max_hp)
+
+    pending_orb_heal = getattr(session, "pending_orb_heal", None)
+    if pending_orb_heal:
+        _request_client_hp_report(session, reason=2)
 
 
 #TODO...
@@ -1340,24 +1544,7 @@ def handle_pickup_lootdrop(session, data):
 
         if "health" in loot:
             hp_gain = int(loot["health"])
-            # Update entity HP
-            ent = session.entities.get(session.clientEntID)
-            
-            # Determine max HP: prefer session-based authoritative, fallback to entity data or 100
-            max_hp = getattr(session, "authoritative_max_hp", None)
-            if max_hp is None and ent:
-                max_hp = ent.get("max_hp", None)
-            max_hp = int(max_hp) if max_hp is not None else 100
-            if max_hp <= 0:
-                max_hp = 100
-
-            current_hp = getattr(session, "authoritative_current_hp", None)
-            if current_hp is None:
-                if ent and "hp" in ent:
-                    current_hp = int(ent.get("hp", max_hp))
-                else:
-                    current_hp = max_hp
-            current_hp = min(max(0, int(current_hp)), max_hp)
+            max_hp, current_hp, ent = _resolve_authoritative_hp_state(session)
             session.authoritative_current_hp = current_hp
             
             if ent:
@@ -1366,21 +1553,50 @@ def handle_pickup_lootdrop(session, data):
                 
             # Check if already at max HP
             actual_gain = 0
-            if current_hp >= max_hp:
-                print(f"[Loot] {char['name']} picked up health globe but HP is full (HP: {current_hp}/{max_hp}).")
+            hp_sync_ready = _has_max_hp_sync_for_current_level(session)
+            if not hp_sync_ready:
+                picked_at_full = current_hp >= max_hp
+                _queue_pending_orb_heal(
+                    session,
+                    hp_gain,
+                    wait_for_max_sync=True,
+                    picked_at_full=picked_at_full,
+                )
+                print(
+                    f"[Loot] {char['name']} deferred orb heal +{hp_gain}; "
+                    f"waiting for max HP sync in {session.current_level}."
+                )
+            elif current_hp >= max_hp:
+                recent_client_hp = _get_recent_client_hp(session, max_age_sec=2.5)
+                if recent_client_hp is not None and recent_client_hp < max_hp:
+                    reconciled_hp = min(max_hp, max(0, int(recent_client_hp)))
+                    apply_gain = min(max_hp - reconciled_hp, hp_gain)
+                    if apply_gain > 0:
+                        new_hp = reconciled_hp + apply_gain
+                        session.authoritative_current_hp = new_hp
+                        if ent:
+                            ent["hp"] = new_hp
+                        _send_player_hp_update(session, apply_gain)
+                        actual_gain = apply_gain
+                        print(
+                            f"[HP DriftFix] Used recent client HP report ({reconciled_hp}/{max_hp}) "
+                            f"for immediate orb heal +{apply_gain}."
+                        )
+                    else:
+                        print(
+                            f"[Loot] {char['name']} orb ignored after report reconcile "
+                            f"(report={reconciled_hp}/{max_hp})."
+                        )
+                else:
+                    print(f"[Loot] {char['name']} picked up health globe but HP is full (HP: {current_hp}/{max_hp}).")
 
-                # Client-side levels can drift by a few HP (client receives local damage first).
-                # Queue a short-lived delayed heal and request fresh HP report (0xF9 -> client sends 0xF6).
-                session.pending_orb_heal = {
-                    "amount": hp_gain,
-                    "expires_at": time.time() + 1.5,
-                }
-
-                bb_hp_req = BitBuffer()
-                bb_hp_req.write_method_6(0, Game.const_390)
-                hp_req_payload = bb_hp_req.to_bytes()
-                hp_req_packet = struct.pack(">HH", 0xF9, len(hp_req_payload)) + hp_req_payload
-                session.conn.sendall(hp_req_packet)
+                    # Fallback path only when recent report is unavailable.
+                    _queue_pending_orb_heal(
+                        session,
+                        hp_gain,
+                        wait_for_max_sync=False,
+                        picked_at_full=True,
+                    )
             else:
                 # Always clamp to max HP
                 new_hp = min(max_hp, current_hp + hp_gain)
@@ -1391,7 +1607,7 @@ def handle_pickup_lootdrop(session, data):
 
                 # Send HP update to client only for real gain
                 if actual_gain > 0:
-                    send_hp_update(session, session.clientEntID, actual_gain)
+                    _send_player_hp_update(session, actual_gain)
                 print(f"[Loot] {char['name']} healed +{actual_gain} HP (Final: {new_hp}/{max_hp}).")
             print(
                 f"[Loot] {char['name']} picked up health globe "
@@ -2354,6 +2570,7 @@ def handle_hp_increase_notice(session, data):
     current_max = int(getattr(session, "authoritative_max_hp", fallback_max) or fallback_max)
     new_max = max(1, current_max + max_hp_delta)
     session.authoritative_max_hp = new_max
+    _mark_max_hp_sync(session)
 
     ent = session.entities.get(session.clientEntID) if session.clientEntID is not None else None
     if ent is not None:
@@ -2363,6 +2580,10 @@ def handle_hp_increase_notice(session, data):
 
     current_hp = int(getattr(session, "authoritative_current_hp", new_max) or new_max)
     session.authoritative_current_hp = min(max(0, current_hp), new_max)
+
+    pending_orb_heal = getattr(session, "pending_orb_heal", None)
+    if pending_orb_heal and pending_orb_heal.get("wait_for_max_sync"):
+        _request_client_hp_report(session)
 
 
 def handle_client_hp_report(session, data):
@@ -2384,30 +2605,98 @@ def handle_client_hp_report(session, data):
     synced_hp = min(max(0, client_curr_hp), max_hp)
     session.authoritative_current_hp = synced_hp
     session.last_client_hp_report_ts = time.time()
+    session.last_client_hp_report_value = synced_hp
 
-    ent = session.entities.get(session.clientEntID) if session.clientEntID is not None else None
+    active_ent_id = _resolve_active_player_entity_id(session)
+    ent = session.entities.get(active_ent_id) if active_ent_id is not None else None
     if ent is not None:
         ent["max_hp"] = max_hp
         ent["hp"] = synced_hp
 
     pending_orb_heal = getattr(session, "pending_orb_heal", None)
     if pending_orb_heal:
+        now = time.time()
         expires_at = float(pending_orb_heal.get("expires_at", 0.0) or 0.0)
-        amount = int(pending_orb_heal.get("amount", 0) or 0)
+        wait_for_max_sync = bool(pending_orb_heal.get("wait_for_max_sync", False))
+        pending_level = pending_orb_heal.get("level")
+        entries = []
+        raw_entries = pending_orb_heal.get("entries")
+        if isinstance(raw_entries, list):
+            for entry in raw_entries:
+                if not isinstance(entry, dict):
+                    continue
+                amount = int(entry.get("amount", 0) or 0)
+                if amount <= 0:
+                    continue
+                queued_at = float(entry.get("queued_at", now) or now)
+                picked_at_full = bool(entry.get("picked_at_full", False))
+                entries.append({
+                    "amount": amount,
+                    "queued_at": queued_at,
+                    "picked_at_full": picked_at_full,
+                })
+        if not entries:
+            amount = int(pending_orb_heal.get("amount", 0) or 0)
+            if amount > 0:
+                entries = [{
+                    "amount": amount,
+                    "queued_at": float(pending_orb_heal.get("queued_at", now) or now),
+                    "picked_at_full": bool(pending_orb_heal.get("picked_at_full", False)),
+                }]
+
+        if pending_level and pending_level != getattr(session, "current_level", None):
+            session.pending_orb_heal = None
+            return
+
+        if now > expires_at:
+            session.pending_orb_heal = None
+            return
+
+        if wait_for_max_sync and not _has_max_hp_sync_for_current_level(session):
+            _request_client_combat_stats_sync(session)
+            return
+
         session.pending_orb_heal = None
 
-        if amount > 0 and time.time() <= expires_at and synced_hp < max_hp:
-            apply_gain = min(max_hp - synced_hp, amount)
-            if apply_gain > 0:
-                new_hp = synced_hp + apply_gain
-                session.authoritative_current_hp = new_hp
+        any_full_pick = any(bool(e.get("picked_at_full")) for e in entries)
+        current_hp = int(synced_hp)
+        applied_total = 0
+        applied_count = 0
+        if entries and current_hp < max_hp:
+            for entry in entries:
+                if current_hp >= max_hp:
+                    break
+                amount = int(entry.get("amount", 0) or 0)
+                if amount <= 0:
+                    continue
+                if entry.get("picked_at_full"):
+                    report_delay = max(0.0, now - float(entry.get("queued_at", now) or now))
+                    print(
+                        f"[HP DriftFix] Reconcile full-pick orb: "
+                        f"client report below max after {report_delay:.3f}s "
+                        f"({current_hp}/{max_hp})."
+                    )
+                apply_gain = min(max_hp - current_hp, amount)
+                if apply_gain <= 0:
+                    continue
+                current_hp += apply_gain
+                applied_total += apply_gain
+                applied_count += 1
+                _send_player_hp_update(session, apply_gain)
+
+            if applied_total > 0:
+                session.authoritative_current_hp = current_hp
                 if ent is not None:
-                    ent["hp"] = new_hp
-                send_hp_update(session, session.clientEntID, apply_gain)
+                    ent["hp"] = current_hp
                 print(
-                    f"[HP DriftFix] Applied delayed orb heal +{apply_gain} "
-                    f"after client HP report ({new_hp}/{max_hp})."
+                    f"[HP DriftFix] Applied delayed orb heal +{applied_total} "
+                    f"after client HP report ({current_hp}/{max_hp}, orbs={applied_count})."
                 )
+        elif any_full_pick:
+            print(
+                f"[HP DriftFix] Skipped delayed orb heal: picked at full HP "
+                f"(report={synced_hp}/{max_hp})."
+            )
 
 
 #TODO...
@@ -2652,7 +2941,10 @@ def handle_grant_reward(session, data):
         
         # Logic for HP orb (20% chance)
         if random.random() < 0.20:
-             hp_gain = int(getattr(session, "authoritative_max_hp", 100) * 0.15)
+             hp_base, current_hp_base, _ = _resolve_authoritative_hp_state(session)
+             if not _has_max_hp_sync_for_current_level(session):
+                 hp_base = max(100, min(hp_base, current_hp_base))
+             hp_gain = int(hp_base * 0.15)
              
         print(f"[Loot Override] {receiver_id} killed {ent_name_lookup or 'Unknown'} (dungeon_lvl={dungeon_level}). Loot: XP={exp}, Gold={gold}, Item={drop_gear}, Material={material_id}")
         
