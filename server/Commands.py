@@ -10,7 +10,7 @@ from bitreader import BitReader
 from constants import GearType, class_3, PowerType, Game, class_119, PET_TYPES, get_egg_id, Entity, Mission
 from BitBuffer import BitBuffer
 from globals import build_start_skit_packet
-from missions import get_mission_extra
+from missions import get_mission_extra, get_mission_id_by_name, get_mission_def
 from accounts import save_characters
 from globals import send_gold_reward, send_gear_reward, send_hp_update, send_entity_heal, send_material_reward, GS, send_npc_dialog, send_consumable_reward, send_charm_reward, send_mount_reward, send_dye_reward, send_new_pet_packet, get_npc_props
 from game_data import get_random_gear_id
@@ -1676,13 +1676,56 @@ def handle_queue_potion(session, data):
     queued_potion_id = br.read_method_20(class_3.const_69)
     #print(f"queued potion ID : {queued_potion_id}")
 
-# i have no clue what purpose does this payload serves
+# Resolve badge key to mission ID
 def handle_badge_request(session, data):
     br = BitReader(data[4:])
     badge_key = br.read_method_26()
     print(f"[0x8D] Badge request: {badge_key}")
 
-#TODO...
+    from missions import get_mission_id_by_name, get_mission_def
+    mission_id = get_mission_id_by_name(badge_key)
+    if mission_id is None:
+        print(f"[Badge] Unknown badge key: {badge_key}")
+        return
+
+    char = session.current_char_dict
+    if not char:
+        return
+
+    missions = char.setdefault("missions", {})
+    mid_str = str(mission_id)
+    m_data = missions.get(mid_str, {})
+
+    # Already completed or turned in → skip
+    state = m_data.get("state", 0)
+    if state >= 2:
+        print(f"[Badge] {badge_key} (ID {mission_id}) already completed for {char.get('name', '?')}")
+        return
+
+    # Ensure mission entry exists and mark active → completed
+    m_data["state"] = 2
+    m_data["progress"] = 1
+    m_data["complete"] = 1
+    missions[mid_str] = m_data
+
+    # Send progress packet (0x83)
+    bb_prog = BitBuffer()
+    bb_prog.write_method_4(mission_id)
+    bb_prog.write_method_4(1)  # progress = 1
+    body_prog = bb_prog.to_bytes()
+    pkt_prog = struct.pack(">HH", 0x83, len(body_prog)) + body_prog
+    session.conn.sendall(pkt_prog)
+
+    # Send completion packet (0x84)
+    bb_comp = BitBuffer()
+    bb_comp.write_method_4(mission_id)
+    bb_comp.write_method_11(0, 1)  # IsDungeon = false
+    body_comp = bb_comp.to_bytes()
+    pkt_comp = struct.pack(">HH", 0x84, len(body_comp)) + body_comp
+    session.conn.sendall(pkt_comp)
+
+    save_characters(session.user_id, session.char_list)
+    print(f"[Badge] {char.get('name', '?')} achieved badge: {badge_key} (Mission {mission_id}) COMPLETED!")
 def handle_power_use(session, data):
     br = BitReader(data[4:])
     power = br.read_method_20(PowerType.const_423)
