@@ -162,14 +162,16 @@ def handle_entity_destroy(session, data):
 
     level = session.current_level
     # remove from this session
-    session.entities.pop(entity_id, None)
+    destroyed_entity = session.entities.pop(entity_id, None) or {}
 
     # If this was the client’s own entity, clear reference
     if session.clientEntID == entity_id:
         session.clientEntID = None
 
     level_map = GS.level_entities.get(level)
+    destroyed_level_entry = None
     if level_map and entity_id in level_map:
+        destroyed_level_entry = level_map.get(entity_id)
         del level_map[entity_id]
         # print(f"[DESTROY] Entity {entity_id} removed from level {level}")
 
@@ -198,6 +200,51 @@ def handle_entity_destroy(session, data):
             # Backup: Trigger on Parrot (ID: 3333726)
             pkt2 = build_start_skit_packet(3333726, dialogue_id=2, mission_id=101)
             session.conn.sendall(pkt2)
+
+    # CraftTownTutorial: Keep clearing for "I Claim This Keep" (mission 5)
+    if session.current_level == "CraftTownTutorial":
+        # Determine destroyed entity name before it is removed from all caches.
+        ent_name = destroyed_entity.get("ent_name") or destroyed_entity.get("name", "")
+        if not ent_name and isinstance(destroyed_level_entry, dict):
+            props = destroyed_level_entry.get("props", {}) if isinstance(destroyed_level_entry, dict) else {}
+            ent_name = props.get("name", "")
+
+        if ent_name == "GoblinArmorSword":
+            print(f"[{session.addr}] [CraftTownTutorial] GoblinArmorSword (Goblin Warlord) destroyed! Triggering cinematic...")
+            from Commands import _persist_char_missions, _set_mission_state
+            from constants import Mission
+            from globals import build_start_skit_packet, send_mission_complete, send_room_sound
+
+            # Find IntroParrot by name from level entities (dynamic IDs),
+            # preferring the one nearest to the player.
+            level_map = GS.level_entities.get("CraftTownTutorial", {})
+            player_ent = session.entities.get(session.clientEntID, {})
+            player_x = int(player_ent.get("pos_x", player_ent.get("x", 0)))
+            parrot_id = None
+            best_dist = None
+            for eid, lent in level_map.items():
+                props = lent.get("props", {}) if isinstance(lent, dict) else {}
+                if props.get("name") != "IntroParrot":
+                    continue
+                px = int(props.get("x", props.get("pos_x", 0)))
+                dist = abs(px - player_x)
+                if best_dist is None or dist < best_dist:
+                    parrot_id = eid
+                    best_dist = dist
+
+            if parrot_id:
+                pkt = build_start_skit_packet(parrot_id, dialogue_id=2, mission_id=5)
+                session.conn.sendall(pkt)
+
+            # Complete mission 5 when the tutorial boss dies.
+            char = session.current_char_dict or {}
+            m5_state = int((char.get("missions", {}).get("5") or {}).get("state", Mission.const_213))
+            if m5_state == Mission.const_58:
+                _set_mission_state(char, 5, Mission.const_72)
+                _persist_char_missions(session, char)
+                send_mission_complete(session, 5)
+                send_room_sound(session, "UI_UnlockHouse", 1.0)
+                print(f"[{session.addr}] Mission 5 completed by GoblinArmorSword defeat")
 
 def handle_buff_tick_dot(session, data):
     br = BitReader(data[4:])

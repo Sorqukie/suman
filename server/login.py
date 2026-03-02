@@ -14,7 +14,7 @@ from ai_logic import AI_ENABLED, ensure_ai_loop, run_ai_loop
 from bitreader import BitReader
 from constants import EntType, load_class_template
 from entity import Send_Entity_Data, ensure_level_npcs, normalize_entity_for_send
-from globals import SECRET, _level_add, all_sessions, GS, HOST, PORTS, send_quest_progress, reset_dungeon_run, init_dungeon_run, send_npc_dialog
+from globals import SECRET, _level_add, all_sessions, GS, HOST, PORTS, send_quest_progress, reset_dungeon_run, init_dungeon_run, send_npc_dialog, send_mission_added
 from level_config import LEVEL_CONFIG, get_spawn_coordinates, send_room_event_start
 from socials import get_group_for_session, online_group_members, update_session_group_cache, build_group_update_packet
 
@@ -471,6 +471,9 @@ def handle_gameserver_login(session, data):
     # Clear per-session dedupe so loot/XP work on every zone entry
     session.processed_reward_sources = set()
     session.granted_xp_targets = set()
+    session._boss_info_sent_ids = set()
+    session._keep_boss_music_started = False
+    session.current_room_id = 0
 
     # Client-spawn mode (dev client or explicit level override)
     if use_client_spawn_npcs:
@@ -495,3 +498,49 @@ def handle_gameserver_login(session, data):
         # Send initial parrot dialogue (Pecky)
         send_npc_dialog(session, 384606, "Squawk! Goblins! Goblins everywhere! Help Pecky!")
         print(f"[{session.addr}] Sent Room Event Start and Parrot Chat for TutorialDungeon")
+
+    # CraftTownTutorial (Keep clearing for "I Claim This Keep" / mission 5)
+    if session.current_level == "CraftTownTutorial":
+        from constants import Mission
+        from Commands import _can_start_mission, _persist_char_missions, _set_mission_state
+        from globals import build_start_skit_packet
+
+        # Ensure mission 5 is truly active on server for this character.
+        # Players can be routed into CraftTownTutorial before accepting from mayor,
+        # which blocks completion/progression logic that expects state=InProgress.
+        char = session.current_char_dict or {}
+        m5_state = int((char.get("missions", {}).get("5") or {}).get("state", Mission.const_213))
+        if m5_state == Mission.const_213 and _can_start_mission(char, 5):
+            _set_mission_state(char, 5, Mission.const_58, curr_count=0)
+            _persist_char_missions(session, char)
+            send_mission_added(session, 5)
+            print(f"[{session.addr}] Activated Mission 5 (ClearYourHouse) on CraftTownTutorial entry")
+
+        # Find the closest IntroParrot entity by name (IDs are dynamically allocated)
+        level_map = GS.level_entities.get("CraftTownTutorial", {})
+        player_x = int(round(new_x))
+        player_y = int(round(new_y))
+        parrot_id = None
+        best_dist = None
+        for eid, ent in level_map.items():
+            props = ent.get("props", {}) if isinstance(ent, dict) else {}
+            if props.get("name") != "IntroParrot":
+                continue
+            ex = int(props.get("x", props.get("pos_x", 0)))
+            ey = int(props.get("y", props.get("pos_y", 0)))
+            dist = abs(ex - player_x) + abs(ey - player_y)
+            if best_dist is None or dist < best_dist:
+                parrot_id = eid
+                best_dist = dist
+
+        if parrot_id:
+            # Use build_start_skit_packet (0x7B) for animated dialog with NPC
+            # facing player and performing skit animations, not just text bubble
+            pkt = build_start_skit_packet(parrot_id, dialogue_id=0, mission_id=5)
+            session.conn.sendall(pkt)
+            print(f"[{session.addr}] Triggered parrot skit (entity {parrot_id}) for CraftTownTutorial")
+        else:
+            print(f"[{session.addr}] Warning: IntroParrot not found in CraftTownTutorial level_entities")
+
+        session.keep_tutorial_state = {"phase": 0, "boss_music_sent": False}
+        print(f"[{session.addr}] CraftTownTutorial mission 5 state sent")

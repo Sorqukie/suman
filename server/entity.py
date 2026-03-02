@@ -570,20 +570,41 @@ def handle_entity_full_update(session, data):
     ent_name = props.get("name", f"Entity_{entity_id}")
     
     if not is_player:
+        session.client_spawn_confirmed = True
         print(f"[{session.addr}] [PKT08] Client-spawn NPC detected in {session.current_level}: {ent_name} ({entity_id})")
         
         # Check if Boss to trigger UI
         from game_data import get_ent_type
-        from globals import send_room_boss_info
+        from globals import send_room_boss_info, send_room_sound
         
         ety = get_ent_type(ent_name)
-        if ety:
-            rank = ety.get("EntRank")
-            # Trigger for Bosses (and maybe MiniBosses if desired, but user said Boss level)
-            if rank == "Boss":
-                # Send EntName (Internal ID) so client can find the asset/head icon.
-                # Sending DisplayName ("The Great Pumpkin") likely fails asset lookup -> 0x0 Bitmap -> Crash #2015
-                send_room_boss_info(session, entity_id, ent_name)
+        rank = ety.get("EntRank") if ety else None
+        is_rank_boss = rank == "Boss"
+        is_keep_boss = (session.current_level == "CraftTownTutorial" and ent_name == "GoblinArmorSword")
+
+        sent_ids = getattr(session, "_boss_info_sent_ids", None)
+        if sent_ids is None:
+            sent_ids = set()
+            session._boss_info_sent_ids = sent_ids
+
+        if (is_rank_boss or is_keep_boss) and entity_id not in sent_ids:
+            boss_name = (ety or {}).get("DisplayName") or ent_name
+            send_room_boss_info(
+                session,
+                entity_id,
+                boss_name,
+                room_id=getattr(session, "current_room_id", 0),
+            )
+            sent_ids.add(entity_id)
+
+            if is_keep_boss and not getattr(session, "_keep_boss_music_started", False):
+                send_room_sound(
+                    session,
+                    "D02_MoodLoop_GoblinHideout",
+                    0.9,
+                    room_id=getattr(session, "current_room_id", 0),
+                )
+                session._keep_boss_music_started = True
 
     session.entities[entity_id] = props
 

@@ -584,6 +584,54 @@ def send_room_event_start(session, room_id, flag):
     session.conn.sendall(pkt)
 
 
+def _find_intro_parrot_by_target_x(level_name: str, target_x: int):
+    level_map = GS.level_entities.get(level_name, {})
+    best_id = None
+    best_dist = None
+    for eid, ent in level_map.items():
+        props = ent.get("props", {}) if isinstance(ent, dict) else {}
+        if props.get("name") != "IntroParrot":
+            continue
+        px = int(props.get("x", props.get("pos_x", 0)))
+        dist = abs(px - int(target_x))
+        if best_dist is None or dist < best_dist:
+            best_dist = dist
+            best_id = eid
+    return best_id
+
+
+def _trigger_crafttown_tutorial_parrot(session, new_x: float):
+    state = getattr(session, "keep_tutorial_state", None)
+    if not isinstance(state, dict):
+        return
+
+    phase = int(state.get("phase", 0))
+    target_x = None
+    next_phase = phase
+
+    # Approximate original cue chain by triggering parrot skits as players
+    # advance deeper into the keep.
+    if phase < 1 and new_x <= -900:
+        target_x = -965
+        next_phase = 1
+    elif phase < 2 and new_x <= -2400:
+        target_x = -2627
+        next_phase = 2
+
+    if target_x is None:
+        return
+
+    parrot_id = _find_intro_parrot_by_target_x("CraftTownTutorial", target_x)
+    if not parrot_id:
+        return
+
+    from globals import build_start_skit_packet
+
+    pkt = build_start_skit_packet(parrot_id, dialogue_id=0, mission_id=5)
+    session.conn.sendall(pkt)
+    state["phase"] = next_phase
+
+
 def handle_entity_incremental_update(session, data):
     payload = data[4:]
     br = BitReader(payload)
@@ -650,6 +698,9 @@ def handle_entity_incremental_update(session, data):
                         char["CurrentLevel"]["x"] = new_x
                         char["CurrentLevel"]["y"] = new_y
                     break
+
+        if curr_level == "CraftTownTutorial":
+            _trigger_crafttown_tutorial_parrot(session, new_x)
 
     for other in GS.all_sessions:
         if other is not session and other.player_spawned and other.current_level == session.current_level:

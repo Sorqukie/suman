@@ -3077,6 +3077,35 @@ def handle_grant_reward(session, data):
     
     print(f"Granted Reward Request for {source_id}: XP={exp}, Gold={gold}, Item={drop_gear}")
 
+    # Track dungeon kill progress
+    from globals import record_dungeon_kill, send_quest_progress
+    progress = record_dungeon_kill(session.current_level, source_id, user_id=session.user_id)
+    if progress:
+        send_quest_progress(session, progress["percent"])
+        if session.current_char_dict:
+            session.current_char_dict["questTrackerState"] = progress["percent"]
+            
+            # Auto-complete dungeon missions when 100% cleared
+            if progress["percent"] >= 100:
+                from globals import send_mission_complete
+                from constants import Mission
+                from missions import get_mission_def
+                
+                char = session.current_char_dict
+                for mid_str, mdata in char.get("missions", {}).items():
+                    if mdata.get("state") == Mission.const_58:
+                        try:
+                            mid = int(mid_str)
+                            mdef = get_mission_def(mid)
+                            if mdef.get("Dungeon") == session.current_level:
+                                _set_mission_state(char, mid, Mission.const_72)
+                                _persist_char_missions(session, char)
+                                send_mission_complete(session, mid)
+                                print(f"[Commands] Dungeon {session.current_level} 100% cleared! Auto-completed Mission {mid}")
+                        except Exception as e:
+                            print(f"[Commands] Error auto-completing dungeon: {e}")
+                            continue
+
 def process_drop_reward(
     session,
     x,

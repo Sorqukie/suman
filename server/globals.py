@@ -96,13 +96,16 @@ def record_dungeon_kill(level, entity_id, user_id=None):
         killed_ids.add(entity_id)
     total = run.get("total", 0)
     if not total:
-        # Recompute total from live entities to avoid stuck 0/partial totals
-        level_map = GS.level_entities.get(level, {})
-        total = sum(
-            1
-            for ent in level_map.values()
-            if ent.get("kind") == "npc" and ent.get("props", {}).get("team") == 2
-        )
+        # Recompute total from JSON to avoid stuck 0
+        import os, json
+        json_path = os.path.join("world_npcs", f"{level}.json")
+        try:
+            if os.path.exists(json_path):
+                with open(json_path, 'r') as file:
+                    data = json.load(file)
+                    total = sum(1 for npc in data if npc.get("team", 0) == 2)
+        except Exception:
+            pass
         run["total"] = total
     kills = len(killed_ids)
     run["killed"] = kills
@@ -123,17 +126,28 @@ def init_dungeon_run(level_name, total_enemies, user_id=None):
 
 def reset_dungeon_run(level_name, user_id=None):
     """Recompute total enemies for a dungeon and reset kill tracking + rewards."""
-    level_map = GS.level_entities.get(level_name, {})
+    import os, json
     total_enemies = 0
+    
+    # 1. Count from JSON file (since load_npc_data_for_level strips team 2)
+    json_path = os.path.join("world_npcs", f"{level_name}.json")
+    try:
+        if os.path.exists(json_path):
+            with open(json_path, 'r') as file:
+                data = json.load(file)
+                total_enemies = sum(1 for npc in data if npc.get("team", 0) == 2)
+    except Exception as e:
+        print(f"Error reading total enemies for {level_name}: {e}")
+
+    # 2. Reset flags in server entities if any
+    level_map = GS.level_entities.get(level_name, {})
     for ent in level_map.values():
         if ent.get("kind") != "npc":
             continue
         props = ent.get("props", {})
         if props.get("team") == 2:
-            total_enemies += 1
-            # Reset per-run flags
+            # We don't add to total_enemies here since JSON is the source of truth for completion.
             props["rewards_granted"] = False
-            # Reset HP if max known
             if "max_hp" in props:
                 props["hp"] = props["max_hp"]
 
@@ -687,15 +701,38 @@ def send_admin_chat(msg, targets=None):
     for sess in targets:
             sess.conn.sendall(pkt)
 
-def send_room_boss_info(session, boss_id, boss_name):
+def _resolve_room_id(session, room_id=None):
+    if room_id is None:
+        room_id = getattr(session, "current_room_id", 0)
+    try:
+        value = int(room_id)
+    except Exception:
+        value = 0
+    return max(0, value)
+
+
+def send_room_sound(session, sound_name: str, volume: float = 1.0, room_id=None):
+    """Send PKTTYPE_PLAY_SOUND (0xA8) to players in the same level."""
+    bb = BitBuffer()
+    bb.write_method_4(_resolve_room_id(session, room_id))
+    bb.write_method_13(sound_name or "")
+    bb.write_method_4(max(0, min(100, int(round(float(volume) * 100)))))
+    body = bb.to_bytes()
+    pkt = struct.pack(">HH", 0xA8, len(body)) + body
+
+    level = session.current_level
+    for other in all_sessions:
+        if other.player_spawned and other.current_level == level:
+            other.conn.sendall(pkt)
+
+
+def send_room_boss_info(session, boss_id, boss_name, room_id=None):
     """
     Sends Packet 0xAC (PKTTYPE_ROOM_BOSS_INFO) to trigger Boss UI (Health Bar).
     Structure: [room_id:4][boss1_id:4][boss1_name:str][boss2_id:4][boss2_name:str]
     """
     bb = BitBuffer()
-    # Room ID: usually 0 or matched to current room index. 
-    # If unknown, 0 might work for single-room dungeons or current active view.
-    bb.write_method_4(0) 
+    bb.write_method_4(_resolve_room_id(session, room_id))
     
     bb.write_method_4(boss_id)
     bb.write_method_26(boss_name)
@@ -713,4 +750,7 @@ def send_room_boss_info(session, boss_id, boss_name):
         if other.player_spawned and other.current_level == level:
              other.conn.sendall(pkt)
     
-    print(f"[BOSS UI] Sent 0xAC for {boss_name} ({boss_id}) in {level}")
+    print(
+        f"[BOSS UI] Sent 0xAC room={_resolve_room_id(session, room_id)} "
+        f"boss={boss_name} ({boss_id}) level={level}"
+    )
