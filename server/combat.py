@@ -88,6 +88,18 @@ def build_gear_change_packet(entity_id: int, equipped_gears: list[dict]) -> byte
     payload = bb.to_bytes()
     return struct.pack(">HH", 0xAF, len(payload)) + payload
 
+
+def _send_dungeon_mission_complete_ui(session, mission_id: int, stars: int = 3, score: int = 0):
+    """Send 0x84 mission completion panel for dungeon missions."""
+    bb = BitBuffer()
+    bb.write_method_4(int(mission_id))
+    bb.write_method_11(True)  # dungeon mission
+    bb.write_method_6(max(0, min(15, int(stars))), 4)
+    bb.write_method_4(max(0, int(score)))
+    payload = bb.to_bytes()
+    session.conn.sendall(struct.pack(">HH", 0x84, len(payload)) + payload)
+
+
 def broadcast_gear_change(session, all_sessions):
     char = session.current_char_dict
     if not char:
@@ -211,9 +223,7 @@ def handle_entity_destroy(session, data):
 
         if ent_name == "GoblinArmorSword":
             print(f"[{session.addr}] [CraftTownTutorial] GoblinArmorSword (Goblin Warlord) destroyed! Triggering cinematic...")
-            from Commands import _persist_char_missions, _set_mission_state
-            from constants import Mission
-            from globals import build_start_skit_packet, send_mission_complete, send_room_sound
+            from globals import build_start_skit_packet
 
             # Find IntroParrot by name from level entities (dynamic IDs),
             # preferring the one nearest to the player.
@@ -236,15 +246,16 @@ def handle_entity_destroy(session, data):
                 pkt = build_start_skit_packet(parrot_id, dialogue_id=2, mission_id=5)
                 session.conn.sendall(pkt)
 
-            # Complete mission 5 when the tutorial boss dies.
-            char = session.current_char_dict or {}
-            m5_state = int((char.get("missions", {}).get("5") or {}).get("state", Mission.const_213))
-            if m5_state == Mission.const_58:
-                _set_mission_state(char, 5, Mission.const_72)
-                _persist_char_missions(session, char)
-                send_mission_complete(session, 5)
-                send_room_sound(session, "UI_UnlockHouse", 1.0)
-                print(f"[{session.addr}] Mission 5 completed by GoblinArmorSword defeat")
+            # If a Tinker cue/entity exists in this tutorial map, trigger follow-up skit.
+            tinker_id = None
+            for eid, lent in level_map.items():
+                props = lent.get("props", {}) if isinstance(lent, dict) else {}
+                name = str(props.get("name", ""))
+                if "tinker" in name.lower():
+                    tinker_id = eid
+                    break
+            if tinker_id:
+                session.conn.sendall(build_start_skit_packet(tinker_id, dialogue_id=0, mission_id=0))
 
 def handle_buff_tick_dot(session, data):
     br = BitReader(data[4:])
@@ -428,6 +439,48 @@ def handle_power_hit(session, data):
         # print(f"[Combat] Entity {target_entity_id} HP: {current_hp} -> {new_hp}")
 
     ent_name = target.get("name") if target else "Unknown"
+    if (
+        target
+        and level == "CraftTownTutorial"
+        and ent_name == "GoblinArmorSword"
+        and not getattr(session, "_keep_boss_intro_started", False)
+    ):
+        from globals import build_start_skit_packet, send_room_boss_info, send_room_sound
+
+        # Force boss UI/music the first time the keep boss is engaged.
+        send_room_boss_info(
+            session,
+            target_entity_id,
+            "Goblin Armor Sword",
+            room_id=getattr(session, "current_room_id", 0),
+        )
+        send_room_sound(
+            session,
+            "D02_MoodLoop_GoblinHideout",
+            0.9,
+            room_id=getattr(session, "current_room_id", 0),
+        )
+
+        # Trigger nearby parrot skit as the boss-intro beat.
+        level_map = GS.level_entities.get("CraftTownTutorial", {})
+        player_ent = session.entities.get(session.clientEntID, {})
+        player_x = int(player_ent.get("pos_x", player_ent.get("x", 0)))
+        parrot_id = None
+        best_dist = None
+        for eid, lent in level_map.items():
+            props = lent.get("props", {}) if isinstance(lent, dict) else {}
+            if props.get("name") != "IntroParrot":
+                continue
+            px = int(props.get("x", props.get("pos_x", 0)))
+            dist = abs(px - player_x)
+            if best_dist is None or dist < best_dist:
+                best_dist = dist
+                parrot_id = eid
+        if parrot_id:
+            session.conn.sendall(build_start_skit_packet(parrot_id, dialogue_id=2, mission_id=5))
+
+        session._keep_boss_intro_started = True
+
     # Trigger reward ONLY on lethal damage and if not already granted
     # NOTE: target is None for client-spawned mobs — rewards for those go through
     # handle_grant_reward in Commands.py, so we skip this block entirely.
@@ -456,7 +509,12 @@ def handle_power_hit(session, data):
             # Track dungeon kill progress
             progress = None
             if not is_treasure_chest:
-                progress = record_dungeon_kill(level, target_entity_id, user_id=session.user_id)
+                progress = record_dungeon_kill(
+                    level,
+                    target_entity_id,
+                    user_id=session.user_id,
+                    npc_props=target,
+                )
             if progress:
                 for s in GS.all_sessions:
                     if s.player_spawned and s.current_level == level:
@@ -481,6 +539,12 @@ def handle_power_hit(session, data):
                                                 _set_mission_state(char, mid, Mission.const_72)
                                                 _persist_char_missions(s, char)
                                                 send_mission_complete(s, mid)
+                                                _send_dungeon_mission_complete_ui(
+                                                    s,
+                                                    mid,
+                                                    stars=3,
+                                                    score=progress.get("kills", 0),
+                                                )
                                                 print(f"[Combat] Dungeon {level} 100% cleared! Auto-completed Mission {mid} for {char.get('name')}")
                                                 
                                                 # Optional: Do we send 0x84 here? The boss kill might trigger a UI element?

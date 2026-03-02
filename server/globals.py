@@ -57,6 +57,36 @@ def get_npc_props(level, entity_id):
             return ent.get("props", ent)
     return None
 
+
+def _is_trackable_dungeon_enemy(npc: dict) -> bool:
+    """Return True for enemies that should count toward dungeon clear progress."""
+    if not isinstance(npc, dict):
+        return False
+    if int(npc.get("team", 0)) != 2:
+        return False
+    # Many dungeon files include decorative/intro enemies in drama state (2).
+    # They are not intended to be kill-count objectives.
+    if int(npc.get("entState", 1)) == 2:
+        return False
+    if bool(npc.get("untargetable", False)):
+        return False
+    return True
+
+
+def _count_trackable_dungeon_enemies_from_json(level_name: str) -> int:
+    import json
+    import os
+
+    json_path = os.path.join("world_npcs", f"{level_name}.json")
+    if not os.path.exists(json_path):
+        return 0
+    try:
+        with open(json_path, "r") as file:
+            data = json.load(file)
+        return sum(1 for npc in data if _is_trackable_dungeon_enemy(npc))
+    except Exception:
+        return 0
+
 def send_quest_progress(session, percent):
     """Send dungeon quest progress update (0xB7) to client.
     percent: 0-100 integer representing kill progress.
@@ -83,10 +113,29 @@ def send_mission_complete(session, mission_id):
     payload = bb.to_bytes()
     session.conn.sendall(struct.pack(">HH", 0x86, len(payload)) + payload)
 
-def record_dungeon_kill(level, entity_id, user_id=None):
+def _normalize_trackable_enemy_view(npc: dict) -> dict:
+    """Normalize runtime entity keys for _is_trackable_dungeon_enemy."""
+    if not isinstance(npc, dict):
+        return {}
+    return {
+        "team": npc.get("team", 0),
+        "entState": npc.get("entState", npc.get("ent_state", 1)),
+        "untargetable": npc.get("untargetable", False),
+    }
+
+
+def record_dungeon_kill(level, entity_id, user_id=None, npc_props=None):
     """Record an NPC kill in the dungeon run tracker.
     Returns {"percent": int, "kills": int, "total": int} or None if not a tracked dungeon.
     """
+    # Guard against counting non-objective entities (players, props, scripted spawns).
+    # For client-spawn dungeons this prevents false 100% completion spikes.
+    if npc_props is None:
+        npc_props = get_npc_props(level, entity_id)
+    normalized = _normalize_trackable_enemy_view(npc_props)
+    if not normalized or not _is_trackable_dungeon_enemy(normalized):
+        return None
+
     key = (level, user_id) if user_id else level
     run = GS.dungeon_runs.get(key)
     if not run:
@@ -96,16 +145,7 @@ def record_dungeon_kill(level, entity_id, user_id=None):
         killed_ids.add(entity_id)
     total = run.get("total", 0)
     if not total:
-        # Recompute total from JSON to avoid stuck 0
-        import os, json
-        json_path = os.path.join("world_npcs", f"{level}.json")
-        try:
-            if os.path.exists(json_path):
-                with open(json_path, 'r') as file:
-                    data = json.load(file)
-                    total = sum(1 for npc in data if npc.get("team", 0) == 2)
-        except Exception:
-            pass
+        total = _count_trackable_dungeon_enemies_from_json(level)
         run["total"] = total
     kills = len(killed_ids)
     run["killed"] = kills
@@ -126,18 +166,7 @@ def init_dungeon_run(level_name, total_enemies, user_id=None):
 
 def reset_dungeon_run(level_name, user_id=None):
     """Recompute total enemies for a dungeon and reset kill tracking + rewards."""
-    import os, json
-    total_enemies = 0
-    
-    # 1. Count from JSON file (since load_npc_data_for_level strips team 2)
-    json_path = os.path.join("world_npcs", f"{level_name}.json")
-    try:
-        if os.path.exists(json_path):
-            with open(json_path, 'r') as file:
-                data = json.load(file)
-                total_enemies = sum(1 for npc in data if npc.get("team", 0) == 2)
-    except Exception as e:
-        print(f"Error reading total enemies for {level_name}: {e}")
+    total_enemies = _count_trackable_dungeon_enemies_from_json(level_name)
 
     # 2. Reset flags in server entities if any
     level_map = GS.level_entities.get(level_name, {})

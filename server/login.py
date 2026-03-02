@@ -21,6 +21,7 @@ from socials import get_group_for_session, online_group_members, update_session_
 # Keep empty in production so dungeon NPCs are server-spawned and obey
 # server-side movement/combat flags (including no-jump attack behavior).
 CLIENT_SPAWN_NPC_LEVELS = {
+    "CraftTownTutorial",
     "CraftTown",
     "NewbieRoad", "NewbieRoadHard",
     "SwampRoadNorth", "SwampRoadNorthHard",
@@ -75,6 +76,27 @@ def _spawn_server_level_npcs_for_session(session, force_reload: bool):
             struct.pack(">HH", 0x0F, len(payload)) + payload
         )
         session.entities[npc["id"]] = npc
+
+    # CraftTownTutorial fallback: if NPCs are server-spawned, emit the intro parrot skit
+    # because the client-side 0x08 hook will not run in this path.
+    if (
+        session.current_level == "CraftTownTutorial"
+        and not getattr(session, "_keep_intro_skit_sent", False)
+    ):
+        level_map = GS.level_entities.get("CraftTownTutorial", {})
+        parrot_id = next(
+            (
+                eid for eid, ent in level_map.items()
+                if isinstance(ent, dict)
+                and isinstance(ent.get("props"), dict)
+                and ent.get("props", {}).get("name") == "IntroParrot"
+            ),
+            None,
+        )
+        if parrot_id is not None:
+            from globals import build_start_skit_packet
+            session.conn.sendall(build_start_skit_packet(parrot_id, dialogue_id=0, mission_id=5))
+            session._keep_intro_skit_sent = True
 
 def _start_client_spawn_fallback(session, force_reload: bool):
     level_name = session.current_level
@@ -473,6 +495,9 @@ def handle_gameserver_login(session, data):
     session.granted_xp_targets = set()
     session._boss_info_sent_ids = set()
     session._keep_boss_music_started = False
+    session._keep_boss_intro_started = False
+    session._keep_intro_skit_sent = False
+    session._keep_room_events_started = set()
     session.current_room_id = 0
 
     # Client-spawn mode (dev client or explicit level override)
@@ -481,7 +506,7 @@ def handle_gameserver_login(session, data):
         is_dungeon_level = _is_dungeon_level_for_runtime(session.current_level)
         if is_dungeon_level:
             # Client will spawn NPCs; start tracker at 0 and let kills recompute totals from live entities.
-            init_dungeon_run(session.current_level, 0)
+            init_dungeon_run(session.current_level, 0, user_id=session.user_id)
             session.current_char_dict["questTrackerState"] = 0
             send_quest_progress(session, 0)
             # Some clients may not emit NPC 0x08 spawns for dungeon maps in non-dev mode.
@@ -542,5 +567,5 @@ def handle_gameserver_login(session, data):
         else:
             print(f"[{session.addr}] Warning: IntroParrot not found in CraftTownTutorial level_entities")
 
-        session.keep_tutorial_state = {"phase": 0, "boss_music_sent": False}
+        session.keep_tutorial_state = {"phase": 0}
         print(f"[{session.addr}] CraftTownTutorial mission 5 state sent")

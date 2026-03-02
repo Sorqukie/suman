@@ -588,7 +588,7 @@ def handle_entity_full_update(session, data):
             session._boss_info_sent_ids = sent_ids
 
         if (is_rank_boss or is_keep_boss) and entity_id not in sent_ids:
-            boss_name = (ety or {}).get("DisplayName") or ent_name
+            boss_name = ent_name
             send_room_boss_info(
                 session,
                 entity_id,
@@ -607,6 +607,19 @@ def handle_entity_full_update(session, data):
                 session._keep_boss_music_started = True
 
     session.entities[entity_id] = props
+
+    if (
+        not is_player
+        and session.current_level == "CraftTownTutorial"
+        and ent_name == "IntroParrot"
+        and not getattr(session, "_keep_intro_skit_sent", False)
+    ):
+        try:
+            from globals import build_start_skit_packet
+            session.conn.sendall(build_start_skit_packet(entity_id, dialogue_id=0, mission_id=5))
+            session._keep_intro_skit_sent = True
+        except Exception:
+            pass
 
     if entity_id == session.clientEntID:
         max_hp = int(getattr(session, "authoritative_max_hp", 0) or 0)
