@@ -7,18 +7,23 @@ import threading
 import traceback
 import time
 
+from BitBuffer import BitBuffer
 from PKTTYPES import PACKET_HANDLERS
 from PolicyServer import start_policy_server
+from constants import Entity
 from globals import HOST, PORTS, handle_entity_destroy_server, GS
 from scheduler import set_active_session_resolver
 from static_server import start_static_server
-from accounts import save_characters
+from accounts import save_characters, load_accounts, load_characters
 from level_config import LEVEL_CONFIG
 
 
 #===========#
 
-ENABLE_ADMIN_PANEL = True
+ENABLE_ADMIN_PANEL = False
+# Keep disabled for normal gameplay flow.
+# When enabled, clients connecting on port 7498 may skip character-select/login flow.
+ENABLE_MASTER_CLIENT_BOOTSTRAP = False
 
 #===========#
 
@@ -87,6 +92,152 @@ def new_transfer_token():
         if t not in GS.session_by_token and t not in GS.pending_world and t not in GS.used_tokens and t not in GS.token_char:
            return t
 
+
+def _select_master_boot_character():
+    """
+    Pick a deterministic character for DEVFLAG_MASTER_CLIENT bootstrap.
+    We prefer latest user IDs first and highest-level character within that user.
+    """
+    try:
+        accounts = load_accounts()
+    except Exception:
+        return None, None
+
+    user_ids = sorted({int(uid) for uid in accounts.values()}, reverse=True)
+    for uid in user_ids:
+        try:
+            chars = load_characters(uid)
+        except Exception:
+            continue
+        if not chars:
+            continue
+        best = max(
+            chars,
+            key=lambda c: (
+                int(c.get("level", 0) or 0),
+                str(c.get("name", "")),
+            ),
+        )
+        return uid, best
+    return None, None
+
+
+def _prepare_master_transfer(char: dict, user_id: int):
+    char_name = str(char.get("name", "")).strip()
+    if not char_name:
+        return None, None, None
+
+    key = (int(user_id), char_name)
+    old_tk = GS.char_tokens.get(key)
+    if old_tk is not None:
+        GS.session_by_token.pop(old_tk, None)
+        GS.pending_world.pop(old_tk, None)
+        GS.used_tokens.pop(old_tk, None)
+        GS.token_char.pop(old_tk, None)
+
+    token = new_transfer_token()
+    GS.char_tokens[key] = token
+    GS.token_char[token] = key
+
+    target_level = char.get("CurrentLevel", {}).get("name", "CraftTown")
+    previous_level = char.get("PreviousLevel", {}).get("name", "NewbieRoad")
+    GS.pending_world[token] = (char, target_level, previous_level)
+    GS.pending_extended[token] = True
+    return token, target_level, previous_level
+
+
+def _send_master_port_packet(session, host: str, port: int):
+    bb = BitBuffer()
+    bb.write_method_26(host or HOST)
+    bb.write_method_91(max(0, int(port)))
+    payload = bb.to_bytes()
+    session.conn.sendall(struct.pack(">HH", 0x23, len(payload)) + payload)
+
+
+def _send_master_start_level_packet(
+    session,
+    map_id: int,
+    level_swf: str,
+    internal_name: str,
+    map_level: int,
+    base_level: int,
+    moment_params: str,
+    alter_params: str,
+    is_instanced: bool,
+    monster_bonus_level: int = 0,
+):
+    bb = BitBuffer()
+    bb.write_method_4(int(map_id))
+    bb.write_method_26(level_swf or "")
+    bb.write_method_26(internal_name or "")
+    bb.write_method_6(max(0, int(map_level)), Entity.MAX_CHAR_LEVEL_BITS)
+    bb.write_method_6(max(0, int(base_level)), Entity.MAX_CHAR_LEVEL_BITS)
+    bb.write_method_4(max(0, int(monster_bonus_level)))
+    bb.write_method_26(moment_params or "")
+    bb.write_method_26(alter_params or "")
+    bb.write_method_15(bool(is_instanced))
+    payload = bb.to_bytes()
+    session.conn.sendall(struct.pack(">HH", 0x24, len(payload)) + payload)
+
+
+def _bootstrap_master_client(session):
+    """
+    DEVFLAG_MASTER_CLIENT bootstrap:
+    - Send 0x23 with game host/port.
+    - Send 0x24 with a transfer token + initial level so Main can create Game.
+    """
+    if not ENABLE_MASTER_CLIENT_BOOTSTRAP:
+        return
+
+    listen_port = int(getattr(session, "listen_port", 0) or 0)
+    if listen_port != 7498:
+        return
+
+    route_port = None
+    for p in PORTS:
+        try:
+            pi = int(p)
+        except Exception:
+            continue
+        if pi != listen_port:
+            route_port = pi
+            break
+    if route_port is None:
+        route_port = listen_port
+
+    _send_master_port_packet(session, HOST, route_port)
+
+    user_id, char = _select_master_boot_character()
+    if not user_id or not char:
+        return
+
+    token, target_level, _previous_level = _prepare_master_transfer(char, user_id)
+    if not token:
+        return
+    session.transfer_token = int(token)
+    session._master_boot_token = int(token)
+
+    level_swf, map_level, base_level, is_dungeon = LEVEL_CONFIG.get(
+        target_level,
+        ("LevelsHome.swf/a_Level_Home", 1, 1, True),
+    )
+    is_hard = str(target_level).endswith("Hard")
+    moment = "Hard" if is_hard else ""
+    alter = "Hard" if is_hard else ""
+
+    _send_master_start_level_packet(
+        session=session,
+        map_id=token,
+        level_swf=level_swf,
+        internal_name=target_level,
+        map_level=map_level,
+        base_level=base_level,
+        moment_params=moment,
+        alter_params=alter,
+        is_instanced=is_dungeon,
+        monster_bonus_level=0,
+    )
+
 def find_active_session(user_id, char_name):
     for s in GS.all_sessions:
         if getattr(s, 'user_id', None) == user_id and getattr(s, 'current_character', None) == char_name and s.authenticated:
@@ -97,9 +248,10 @@ def find_active_session(user_id, char_name):
 set_active_session_resolver(find_active_session)
 
 class ClientSession:
-    def __init__(self, conn, addr):
+    def __init__(self, conn, addr, listen_port=None):
         self.conn = conn
         self.addr = addr
+        self.listen_port = listen_port
         self.running = True
 
         # Authentication / account
@@ -234,6 +386,13 @@ def handle_client(session: ClientSession):
     print("Connected:", addr)
     conn.settimeout(300)
     buffer = bytearray()
+
+    # In master-client mode, Main expects 0x23 + 0x24 immediately to create Game.
+    try:
+        _bootstrap_master_client(session)
+    except Exception:
+        traceback.print_exc()
+
     try:
         while True:
             chunk = conn.recv(4096)
@@ -294,7 +453,7 @@ def start_server(port):
 def accept_connections(s, port):
     while True:
         conn, addr = s.accept()
-        session = ClientSession(conn, addr)
+        session = ClientSession(conn, addr, listen_port=port)
         GS.all_sessions.append(session)
         threading.Thread(target=handle_client, args=(session,), daemon=True).start()
 

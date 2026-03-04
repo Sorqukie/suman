@@ -528,7 +528,13 @@ def handle_gameserver_login(session, data):
     if session.current_level == "CraftTownTutorial":
         from constants import Mission
         from Commands import _can_start_mission, _persist_char_missions, _set_mission_state
-        from globals import build_start_skit_packet
+        from globals import build_start_skit_packet, send_room_boss_info
+        
+        # Trigger room 0 client scripts (e.g., Intro Parrot cutscene)
+        send_room_event_start(session, 0, True)
+        # Set Boss Info so the HP bar displays (GoblinArmorSword)
+        send_room_boss_info(session, 614853, "Goblin Warlord")
+        print(f"[{session.addr}] Sent Room Event Start and Boss Info for CraftTownTutorial")
 
         # Ensure mission 5 is truly active on server for this character.
         # Players can be routed into CraftTownTutorial before accepting from mayor,
