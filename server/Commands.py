@@ -1421,7 +1421,11 @@ def handle_set_level_complete(session, data):
     from globals import send_mission_complete
     
     completed_mission_id = None
-    if cleared_dungeon:
+    crafttown_ready = (
+        session.current_level != "CraftTownTutorial"
+        or bool((getattr(session, "keep_tutorial_state", {}) or {}).get("boss_defeated"))
+    )
+    if cleared_dungeon and crafttown_ready:
         for mid_str, mdata in player_missions.items():
             if mdata.get("state") == Mission.const_58:  # In progress
                 try:
@@ -3106,7 +3110,11 @@ def handle_grant_reward(session, data):
             session.current_char_dict["questTrackerState"] = progress["percent"]
             
             # Auto-complete dungeon missions when 100% cleared
-            if progress["percent"] >= 100:
+            crafttown_ready = (
+                session.current_level != "CraftTownTutorial"
+                or bool((getattr(session, "keep_tutorial_state", {}) or {}).get("boss_defeated"))
+            )
+            if progress["percent"] >= 100 and crafttown_ready:
                 from globals import send_mission_complete
                 from constants import Mission
                 from missions import get_mission_def

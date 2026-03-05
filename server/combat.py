@@ -222,6 +222,12 @@ def handle_entity_destroy(session, data):
             ent_name = props.get("name", "")
 
         if ent_name in ("GoblinArmorSword", "GoblinShamanHood"):
+            if ent_name == "GoblinShamanHood":
+                state = getattr(session, "keep_tutorial_state", None)
+                if not isinstance(state, dict):
+                    state = {}
+                    session.keep_tutorial_state = state
+                state["boss_defeated"] = True
             print(f"[{session.addr}] [CraftTownTutorial] {ent_name} (Goblin Warlord) destroyed! Triggering cinematic...")
             from globals import build_start_skit_packet
 
@@ -523,7 +529,11 @@ def handle_power_hit(session, data):
                             s.current_char_dict["questTrackerState"] = progress["percent"]
                             
                             # Auto-complete dungeon missions when 100% cleared
-                            if progress["percent"] >= 100:
+                            crafttown_ready = (
+                                level != "CraftTownTutorial"
+                                or bool((getattr(s, "keep_tutorial_state", {}) or {}).get("boss_defeated"))
+                            )
+                            if progress["percent"] >= 100 and crafttown_ready:
                                 from Commands import _set_mission_state, _persist_char_missions
                                 from globals import send_mission_complete
                                 from constants import Mission

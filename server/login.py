@@ -530,8 +530,11 @@ def handle_gameserver_login(session, data):
         from Commands import _can_start_mission, _persist_char_missions, _set_mission_state
         from globals import build_start_skit_packet, send_room_boss_info
         
-        # Trigger room 0 client scripts (e.g., Intro Parrot cutscene)
-        send_room_event_start(session, 0, True)
+        # Prime tutorial room scripts across the keep so trigger volumes/cutscenes
+        # are active even if the client skips an early zone-enter packet.
+        for room_id in range(0, 8):
+            send_room_event_start(session, room_id, True)
+        session._keep_room_events_started.update(range(0, 8))
         # Set Boss Info so the HP bar displays (GoblinArmorSword)
         send_room_boss_info(session, 614853, "Goblin Warlord")
         print(f"[{session.addr}] Sent Room Event Start and Boss Info for CraftTownTutorial")
@@ -573,5 +576,5 @@ def handle_gameserver_login(session, data):
         else:
             print(f"[{session.addr}] Warning: IntroParrot not found in CraftTownTutorial level_entities")
 
-        session.keep_tutorial_state = {"phase": 0}
+        session.keep_tutorial_state = {"phase": 0, "boss_defeated": False}
         print(f"[{session.addr}] CraftTownTutorial mission 5 state sent")

@@ -600,6 +600,72 @@ def _find_intro_parrot_by_target_x(level_name: str, target_x: int):
     return best_id
 
 
+def _find_nearest_session_entity(session, names: set[str] | None, ref_x: float, ref_y: float, cue_names: set[str] | None = None):
+    best_id = None
+    best_dist = None
+    for eid, props in session.entities.items():
+        if not isinstance(props, dict):
+            continue
+        ent_name = str(props.get("name", ""))
+        cue_data = props.get("cue_data", {}) if isinstance(props.get("cue_data"), dict) else {}
+        cue_name = str(cue_data.get("character_name", ""))
+        if names and ent_name not in names:
+            continue
+        if cue_names and cue_name not in cue_names:
+            continue
+        ex = float(props.get("pos_x", props.get("x", 0)))
+        ey = float(props.get("pos_y", props.get("y", 0)))
+        dist = abs(ex - ref_x) + abs(ey - ref_y)
+        if best_dist is None or dist < best_dist:
+            best_dist = dist
+            best_id = int(eid)
+    return best_id, best_dist
+
+
+def _trigger_crafttown_tutorial_boss_intro(session, state: dict):
+    player = session.entities.get(session.clientEntID, {})
+    player_x = float(player.get("pos_x", player.get("x", 0)))
+    player_y = float(player.get("pos_y", player.get("y", 0)))
+
+    # Trigger the original client boss flow by killing the real "am_LastGuy"
+    # cue instead of hard-destroying random GoblinDagger entities.
+    last_guy_id, _ = _find_nearest_session_entity(
+        session,
+        {"GoblinDagger"},
+        player_x,
+        player_y,
+        cue_names={"am_LastGuy"},
+    )
+    from globals import send_hp_update
+
+    if last_guy_id:
+        send_hp_update(session, last_guy_id, -999999)
+        eprops = session.entities.get(last_guy_id, {})
+        if isinstance(eprops, dict):
+            eprops["ent_state"] = 6
+        print(f"[CraftTownTutorial] Forced am_LastGuy death ({last_guy_id}) for boss intro.")
+    else:
+        # Fallback for clients where cue name is not included in packet 0x08.
+        # Prefer the nearest GoblinDagger in the boss area instead of spawning a
+        # synthetic boss entity that can desync client-side room scripts.
+        fallback_id, _ = _find_nearest_session_entity(
+            session,
+            {"GoblinDagger"},
+            player_x,
+            player_y,
+        )
+        if fallback_id:
+            send_hp_update(session, fallback_id, -999999)
+            eprops = session.entities.get(fallback_id, {})
+            if isinstance(eprops, dict):
+                eprops["ent_state"] = 6
+            print(f"[CraftTownTutorial] Fallback: forced nearby GoblinDagger death ({fallback_id}) for boss intro.")
+        else:
+            print("[CraftTownTutorial] Warning: am_LastGuy/nearby GoblinDagger not found; intro may not trigger.")
+
+    state["phase"] = 3
+
+
 def _trigger_crafttown_tutorial_parrot(session, new_x: float):
     state = getattr(session, "keep_tutorial_state", None)
     if not isinstance(state, dict):
@@ -608,6 +674,9 @@ def _trigger_crafttown_tutorial_parrot(session, new_x: float):
     phase = int(state.get("phase", 0))
     target_x = None
     next_phase = phase
+    player = session.entities.get(session.clientEntID, {})
+    player_x = float(player.get("pos_x", player.get("x", new_x)))
+    player_y = float(player.get("pos_y", player.get("y", 0)))
 
     # Approximate original cue chain by triggering parrot skits as players
     # advance deeper into the keep.
@@ -617,54 +686,23 @@ def _trigger_crafttown_tutorial_parrot(session, new_x: float):
     elif phase < 2 and new_x <= -2400:
         target_x = -2627
         next_phase = 2
-    elif phase < 3 and new_x <= -3200:
-        next_phase = 3
-        
-        from globals import handle_entity_destroy_server, GS
-        for eid, eprops in list(session.entities.items()):
-            ent_name = eprops.get("name", "")
-            if "GoblinDagger" in ent_name and eprops.get("team") != 1:
-                handle_entity_destroy_server(session, eid, GS.all_sessions)
-                print(f"[CraftTownTutorial] Triggering boss cutscene by destroying {ent_name} ({eid})")
-
-        from entity import allocate_entity_id, normalize_entity_for_send, Send_Entity_Data
-        import struct
-
-        boss_id = allocate_entity_id()
-        boss_ent = {
-            "id": boss_id,
-            "name": "GoblinShamanHood",
-            "x": -4313,
-            "y": 444,
-            "v": 0,
-            "render_depth_offset": 0,
-            "team": 2, 
-            "cue_data": {"character_name": "am_Boss"},
-            "summonerId": 0,
-            "power_id": 0,
-            "entState": 0,
-            "facing_left": True,
-            "health_delta": 0,
-            "buffs": [],
-        }
-
-        GS.level_entities.setdefault(session.current_level, {})[boss_id] = {
-            "id": boss_id,
-            "kind": "npc",
-            "session": None,
-            "props": boss_ent
-        }
-
-        flat = normalize_entity_for_send(boss_ent)
-        pkt = Send_Entity_Data(flat)
-        session.conn.sendall(struct.pack(">HH", 0x0F, len(pkt)) + pkt)
-
-        # Ensure combat.py sees it as a keep boss
-        from globals import send_room_boss_info, send_room_sound
-        send_room_boss_info(session, boss_id, "Ranik, The Geomancer", room_id=getattr(session, "current_room_id", 0))
-        send_room_sound(session, "D02_MoodLoop_GoblinHideout", 0.9, room_id=getattr(session, "current_room_id", 0))
-
-        state["phase"] = next_phase
+    elif phase < 3:
+        oldman_id, oldman_dist = _find_nearest_session_entity(
+            session,
+            {"NPCHomeGemMerchant"},
+            player_x,
+            player_y,
+        )
+        reached_boss_trigger = (
+            (new_x <= -3200)
+            or (
+                phase >= 2
+                and oldman_id is not None
+                and (oldman_dist or 0) <= 700
+            )
+        )
+        if reached_boss_trigger:
+            _trigger_crafttown_tutorial_boss_intro(session, state)
         return
 
     if target_x is None:
