@@ -617,6 +617,55 @@ def _trigger_crafttown_tutorial_parrot(session, new_x: float):
     elif phase < 2 and new_x <= -2400:
         target_x = -2627
         next_phase = 2
+    elif phase < 3 and new_x <= -3200:
+        next_phase = 3
+        
+        from globals import handle_entity_destroy_server, GS
+        for eid, eprops in list(session.entities.items()):
+            ent_name = eprops.get("name", "")
+            if "GoblinDagger" in ent_name and eprops.get("team") != 1:
+                handle_entity_destroy_server(session, eid, GS.all_sessions)
+                print(f"[CraftTownTutorial] Triggering boss cutscene by destroying {ent_name} ({eid})")
+
+        from entity import allocate_entity_id, normalize_entity_for_send, Send_Entity_Data
+        import struct
+
+        boss_id = allocate_entity_id()
+        boss_ent = {
+            "id": boss_id,
+            "name": "GoblinShamanHood",
+            "x": -4313,
+            "y": 444,
+            "v": 0,
+            "render_depth_offset": 0,
+            "team": 2, 
+            "cue_data": {"character_name": "am_Boss"},
+            "summonerId": 0,
+            "power_id": 0,
+            "entState": 0,
+            "facing_left": True,
+            "health_delta": 0,
+            "buffs": [],
+        }
+
+        GS.level_entities.setdefault(session.current_level, {})[boss_id] = {
+            "id": boss_id,
+            "kind": "npc",
+            "session": None,
+            "props": boss_ent
+        }
+
+        flat = normalize_entity_for_send(boss_ent)
+        pkt = Send_Entity_Data(flat)
+        session.conn.sendall(struct.pack(">HH", 0x0F, len(pkt)) + pkt)
+
+        # Ensure combat.py sees it as a keep boss
+        from globals import send_room_boss_info, send_room_sound
+        send_room_boss_info(session, boss_id, "Ranik, The Geomancer", room_id=getattr(session, "current_room_id", 0))
+        send_room_sound(session, "D02_MoodLoop_GoblinHideout", 0.9, room_id=getattr(session, "current_room_id", 0))
+
+        state["phase"] = next_phase
+        return
 
     if target_x is None:
         return
@@ -630,7 +679,6 @@ def _trigger_crafttown_tutorial_parrot(session, new_x: float):
     pkt = build_start_skit_packet(parrot_id, dialogue_id=0, mission_id=5)
     session.conn.sendall(pkt)
     state["phase"] = next_phase
-
 
 def handle_entity_incremental_update(session, data):
     payload = data[4:]

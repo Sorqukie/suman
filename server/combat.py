@@ -93,7 +93,7 @@ def _send_dungeon_mission_complete_ui(session, mission_id: int, stars: int = 3, 
     """Send 0x84 mission completion panel for dungeon missions."""
     bb = BitBuffer()
     bb.write_method_4(int(mission_id))
-    bb.write_method_11(True)  # dungeon mission
+    bb.write_method_11(True, 1)  # dungeon mission (boolean = 1 bit)
     bb.write_method_6(max(0, min(15, int(stars))), 4)
     bb.write_method_4(max(0, int(score)))
     payload = bb.to_bytes()
@@ -221,8 +221,8 @@ def handle_entity_destroy(session, data):
             props = destroyed_level_entry.get("props", {}) if isinstance(destroyed_level_entry, dict) else {}
             ent_name = props.get("name", "")
 
-        if ent_name == "GoblinArmorSword":
-            print(f"[{session.addr}] [CraftTownTutorial] GoblinArmorSword (Goblin Warlord) destroyed! Triggering cinematic...")
+        if ent_name in ("GoblinArmorSword", "GoblinShamanHood"):
+            print(f"[{session.addr}] [CraftTownTutorial] {ent_name} (Goblin Warlord) destroyed! Triggering cinematic...")
             from globals import build_start_skit_packet
 
             # Find IntroParrot by name from level entities (dynamic IDs),
