@@ -448,7 +448,7 @@ def handle_power_hit(session, data):
     if (
         target
         and level == "CraftTownTutorial"
-        and ent_name == "GoblinArmorSword"
+        and ent_name == "GoblinShamanHood"
         and not getattr(session, "_keep_boss_intro_started", False)
     ):
         from globals import build_start_skit_packet, send_room_boss_info, send_room_sound
@@ -457,7 +457,7 @@ def handle_power_hit(session, data):
         send_room_boss_info(
             session,
             target_entity_id,
-            "Goblin Armor Sword",
+            "Ranik, The Geomancer",
             room_id=getattr(session, "current_room_id", 0),
         )
         send_room_sound(

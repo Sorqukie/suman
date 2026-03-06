@@ -580,7 +580,7 @@ def handle_entity_full_update(session, data):
         ety = get_ent_type(ent_name)
         rank = ety.get("EntRank") if ety else None
         is_rank_boss = rank == "Boss"
-        is_keep_boss = (session.current_level == "CraftTownTutorial" and ent_name == "GoblinArmorSword")
+        is_keep_boss = (session.current_level == "CraftTownTutorial" and ent_name == "GoblinShamanHood")
 
         sent_ids = getattr(session, "_boss_info_sent_ids", None)
         if sent_ids is None:
