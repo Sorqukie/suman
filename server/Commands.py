@@ -1446,9 +1446,9 @@ def handle_set_level_complete(session, data):
 
     if completed_mission_id is not None:
         # Send 0x84 (Mission Complete UI) for the dungeon mission
-        bb = BitBuffer()
+        bb= BitBuffer()
         bb.write_method_4(completed_mission_id)
-        bb.write_method_11(True) # true if this is a dungeon
+        bb.write_method_11(1, 1) # true if this is a dungeon
         bb.write_method_6(pkt_level_width_score or 3, 4) # Stars
         bb.write_method_4(pkt_bonus_score_total) # Dungeon score
         payload = bb.to_bytes()

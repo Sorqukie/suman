@@ -221,14 +221,13 @@ def handle_entity_destroy(session, data):
             props = destroyed_level_entry.get("props", {}) if isinstance(destroyed_level_entry, dict) else {}
             ent_name = props.get("name", "")
 
-        if ent_name in ("GoblinArmorSword", "GoblinShamanHood"):
-            if ent_name == "GoblinShamanHood":
-                state = getattr(session, "keep_tutorial_state", None)
-                if not isinstance(state, dict):
-                    state = {}
-                    session.keep_tutorial_state = state
-                state["boss_defeated"] = True
-            print(f"[{session.addr}] [CraftTownTutorial] {ent_name} (Goblin Warlord) destroyed! Triggering cinematic...")
+        if ent_name == "GoblinShamanHood":
+            state = getattr(session, "keep_tutorial_state", None)
+            if not isinstance(state, dict):
+                state = {}
+                session.keep_tutorial_state = state
+            state["boss_defeated"] = True
+            print(f"[{session.addr}] [CraftTownTutorial] Ranik, The Geomancer destroyed! Triggering cinematic...")
             from globals import build_start_skit_packet
 
             # Find IntroParrot by name from level entities (dynamic IDs),
