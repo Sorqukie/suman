@@ -664,74 +664,15 @@ def _trigger_crafttown_tutorial_boss_intro(session, state: dict):
             print("[CraftTownTutorial] Warning: am_LastGuy/nearby GoblinDagger not found; intro may not trigger.")
 
     # ------------------------------------------------------------------
-    # Spawn the Geomancer boss entity so the client can see it.
-    # The client SWF has bHoldSpawn=true on am_Boss, meaning it will NOT
-    # auto-spawn.  Originally the client's UpdateRoom would call
-    # am_Boss.Spawn() when the player hit collision trigger am_Trigger_01,
-    # but the server bypasses that trigger.  We send a 0x0F spawn packet
-    # directly so the boss entity exists for the cutscene and fight.
+    # Send the boss UI info to the client so the health bar shows up.
+    # The client handles spawning am_Boss directly now via bHoldSpawn=false.
     # ------------------------------------------------------------------
-    from entity import allocate_entity_id, Send_Entity_Data, normalize_entity_for_send
     from globals import send_room_boss_info
 
-    boss_eid = allocate_entity_id()
-    boss_entity = {
-        "id": boss_eid,
-        "name": "GoblinShamanHood",
-        "is_player": False,
-        "x": 49,
-        "y": 1459,
-        "v": 0,
-        "team": 2,
-        "untargetable": False,
-        "render_depth_offset": -12,
-        "character_name": ",GoblinShamanHood",
-        "DramaAnim": "",
-        "SleepAnim": "",
-        "summonerId": 0,
-        "power_id": 0,
-        "entState": 0,          # 0 = active (visible & attackable)
-        "facing_left": False,
-        "health_delta": 0,
-        "buffs": [],
-        "cue_data": {
-            "character_name": ",GoblinShamanHood",
-            "DramaAnim": "",
-            "SleepAnim": "",
-        },
-    }
-
-    flat = normalize_entity_for_send(boss_entity)
-    pkt = Send_Entity_Data(flat)
-    framed = struct.pack(">HH", 0x0F, len(pkt)) + pkt
-    session.conn.sendall(framed)
-
-    # Track the entity in the session and level maps
-    session.entities[boss_eid] = {
-        "pos_x": 49, "pos_y": 1459, "velocity_x": 0,
-        "name": "GoblinShamanHood", "ent_name": "GoblinShamanHood",
-        "team": 2, "is_player": False, "ent_state": 0,
-    }
-    level_map = GS.level_entities.setdefault("CraftTownTutorial", {})
-    level_map[boss_eid] = {
-        "id": boss_eid,
-        "kind": "npc",
-        "session": None,
-        "props": {
-            "id": boss_eid, "name": "GoblinShamanHood",
-            "x": 49, "y": 1459, "team": 2,
-            "entState": 0, "character_name": ",GoblinShamanHood",
-        },
-    }
-
-    # Show the boss health bar UI
-    send_room_boss_info(
-        session,
-        boss_eid,
-        "Ranik, The Geomancer",
-        room_id=getattr(session, "current_room_id", 0),
-    )
-    print(f"[CraftTownTutorial] Spawned Geomancer boss entity ({boss_eid}) for boss intro.")
+    # We dont have the client-spawned entity ID yet, but the client matches by name.
+    # So we send 0 as the ID so the boss UI appears.
+    send_room_boss_info(session, 0, "Ranik, The Geomancer", room_id=getattr(session, "current_room_id", 0))
+    print(f"[CraftTownTutorial] Sent boss UI info for Ranik, The Geomancer for boss intro.")
 
     state["phase"] = 3
 

@@ -530,14 +530,14 @@ def handle_gameserver_login(session, data):
         from Commands import _can_start_mission, _persist_char_missions, _set_mission_state
         from globals import build_start_skit_packet, send_room_boss_info
         
-        # Prime tutorial room scripts across the keep so trigger volumes/cutscenes
-        # are active even if the client skips an early zone-enter packet.
-        for room_id in range(0, 8):
-            send_room_event_start(session, room_id, True)
-        session._keep_room_events_started.update(range(0, 8))
-        # Set Boss Info so the HP bar displays (GoblinArmorSword)
-        send_room_boss_info(session, 614853, "Goblin Warlord")
-        print(f"[{session.addr}] Sent Room Event Start and Boss Info for CraftTownTutorial")
+        # Prime the first two tutorial rooms so initial cutscenes/scripts fire.
+        # Room 7 contains the boss quest completion trigger, so we don't start it here.
+        send_room_event_start(session, 0, True)
+        send_room_event_start(session, 1, True)
+        
+        # Set Boss Info so the HP bar displays
+        send_room_boss_info(session, 0, "Ranik, The Geomancer")
+        print(f"[{session.addr}] Sent Room 0/1 start and Boss Info for CraftTownTutorial")
 
         # Ensure mission 5 is truly active on server for this character.
         # Players can be routed into CraftTownTutorial before accepting from mayor,
