@@ -46,6 +46,8 @@ package
       
       public var monsterList:Vector.<a_Cue>;
       
+      public var bIntroStarted:Boolean = false;
+      
       public function a_Room_MainTutorial()
       {
          super();
@@ -58,10 +60,13 @@ package
       public function InitRoom(param1:a_GameHook) : void
       {
          var _loc2_:a_Cue = null;
+         this.bIntroStarted = false;
          this.am_Boss.displayName = "Ranik, The Geomancer";
+         this.am_Boss.visible = false;
          this.am_Boss.bHoldSpawn = true;
+         this.am_Boss["entType"] = "IntroGoblinShamanHood";
          param1.initialPhase = this.UpdateRoom;
-         param1.bossFightPhase = null;
+         this.am_LastGuy.characterName = "am_LastGuy";
          this.am_LastGuy.AddBuff("Untouchable");
          this.am_Boss.AddBuff("Untouchable");
          param1.bossFightBeginsWhenThisGuyIsDead = "am_LastGuy";
@@ -83,10 +88,16 @@ package
       
       public function UpdateRoom(param1:a_GameHook) : void
       {
+         if(this.bIntroStarted)
+         {
+            return;
+         }
          if(param1.OnTrigger("am_Trigger_01") || !this.am_LastGuy.Health())
          {
+            this.bIntroStarted = true;
             this.am_LastGuy.Kill();
             this.am_Boss.Spawn();
+            param1.PlayScript(param1.cutSceneStartBoss);
             param1.bossFightPhase = this.UpdateBossFight;
          }
       }
@@ -98,6 +109,7 @@ package
          {
             return;
          }
+         this.am_Boss.visible = true;
          this.am_Boss.RemoveBuff("Untouchable");
          if(this.am_Boss.Defeated())
          {
@@ -113,6 +125,7 @@ package
             {
                _loc2_.Remove();
                _loc2_.Spawn();
+               _loc2_.Aggro();
                this.spawnIndex = this.spawnIndex < this.numMonsters - 1 ? uint(this.spawnIndex + 1) : 0;
             }
          }
@@ -214,8 +227,6 @@ package
       internal function frame1() : *
       {
       }
-   }
-}
    }
 }
 

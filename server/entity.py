@@ -463,7 +463,13 @@ def handle_entity_full_update(session, data):
     cue_data = {}
     if has_cue:
         if bool(br.read_method_15()):
-            cue_data["character_name"] = br.read_method_13()
+            cname = br.read_method_13()
+            cue_data["character_name"] = cname
+            # DB specific: if character_name starts with a comma, it overrides the entity type
+            if cname.startswith(","):
+                override_name = cname[1:]
+                if override_name:
+                    ent_name = override_name
         if bool(br.read_method_15()):
             cue_data["DramaAnim"] = br.read_method_13()
         if bool(br.read_method_15()):
@@ -796,8 +802,13 @@ def normalize_entity_for_send(entity: dict) -> dict:
     cue = entity.get("cue_data", {})
     if cue:
         for key in ("character_name", "DramaAnim", "SleepAnim"):
-            if key in cue and cue[key]:
-                out[key] = cue[key]
+            val = cue.get(key)
+            if val:
+                out[key] = val
+                if key == "character_name" and val.startswith(","):
+                    override_name = val[1:]
+                    if override_name:
+                        out["name"] = override_name
 
     out.setdefault("character_name", "")
     out.setdefault("DramaAnim", "")
