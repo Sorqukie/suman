@@ -221,7 +221,7 @@ def handle_entity_destroy(session, data):
             props = destroyed_level_entry.get("props", {}) if isinstance(destroyed_level_entry, dict) else {}
             ent_name = props.get("name", "")
 
-        if ent_name == "GoblinShamanHood":
+        if ent_name in ("GoblinShamanHood", "IntroGoblinShamanHood"):
             state = getattr(session, "keep_tutorial_state", None)
             if not isinstance(state, dict):
                 state = {}

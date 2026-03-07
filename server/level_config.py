@@ -664,16 +664,9 @@ def _trigger_crafttown_tutorial_boss_intro(session, state: dict):
             print("[CraftTownTutorial] Warning: am_LastGuy/nearby GoblinDagger not found; intro may not trigger.")
 
     # ------------------------------------------------------------------
-    # Send the boss UI info to the client so the health bar shows up.
-    # The client handles spawning am_Boss directly now via bHoldSpawn=false.
+    # The client handles spawning am_Boss directly now via the trigger.
+    # The server automatically sends UI info when it sees the 0x08 packet.
     # ------------------------------------------------------------------
-    from globals import send_room_boss_info
-
-    # We dont have the client-spawned entity ID yet, but the client matches by name.
-    # So we send 0 as the ID so the boss UI appears.
-    send_room_boss_info(session, 0, "Ranik, The Geomancer", room_id=getattr(session, "current_room_id", 0))
-    print(f"[CraftTownTutorial] Sent boss UI info for Ranik, The Geomancer for boss intro.")
-
     state["phase"] = 3
 
 

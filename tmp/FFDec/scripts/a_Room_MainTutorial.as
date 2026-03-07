@@ -63,6 +63,7 @@ package
          param1.initialPhase = this.UpdateRoom;
          param1.bossFightPhase = null;
          this.am_LastGuy.AddBuff("Untouchable");
+         this.am_Boss.AddBuff("Untouchable");
          param1.bossFightBeginsWhenThisGuyIsDead = "am_LastGuy";
          this.numMonsters = this.am_MonsterGroup.numChildren;
          this.monsterList = new Vector.<a_Cue>(this.numMonsters,true);
@@ -82,7 +83,7 @@ package
       
       public function UpdateRoom(param1:a_GameHook) : void
       {
-         if(param1.OnTrigger("am_Trigger_01"))
+         if(param1.OnTrigger("am_Trigger_01") || !this.am_LastGuy.Health())
          {
             this.am_LastGuy.Kill();
             this.am_Boss.Spawn();
@@ -93,6 +94,11 @@ package
       public function UpdateBossFight(param1:a_GameHook) : void
       {
          var _loc2_:a_Cue = null;
+         if(!param1.OnScriptFinish(param1.cutSceneStartBoss))
+         {
+            return;
+         }
+         this.am_Boss.RemoveBuff("Untouchable");
          if(this.am_Boss.Defeated())
          {
             param1.Group(this.am_MonsterGroup).Kill();
@@ -152,7 +158,7 @@ package
          catch(e:Error)
          {
          }
-         this.am_Boss.characterName = ",GoblinShamanHood";
+         this.am_Boss.characterName = ",IntroGoblinShamanHood";
          this.am_Boss.displayName = "";
          this.am_Boss.dramaAnim = "";
          this.am_Boss.itemDrop = "";
@@ -208,6 +214,8 @@ package
       internal function frame1() : *
       {
       }
+   }
+}
    }
 }
 
