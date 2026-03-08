@@ -1,4 +1,8 @@
 #!/usr/bin/env python3
+from console_control import install_console_output_override, console_print
+
+install_console_output_override()
+
 import secrets
 import socket
 import struct
@@ -441,13 +445,13 @@ def start_server(port):
     try:
         s.bind((HOST, port))
     except PermissionError:
-        print(f"Error: Cannot bind to port {port}. Ports below 1024 require root privileges.")
+        console_print(f"Error: Cannot bind to port {port}. Ports below 1024 require root privileges.")
         return None
     except OSError as e:
-        print(f"Error: Cannot bind to port {port}. {e}")
+        console_print(f"Error: Cannot bind to port {port}. {e}")
         return None
     s.listen(5)
-    print(f"Server listening on {HOST}:{port}")
+    console_print(f"Server listening on {HOST}:{port}")
     return s
 
 def accept_connections(s, port):
@@ -470,17 +474,17 @@ if __name__ == "__main__":
     start_policy_server(host="127.0.0.1", port=843)
     start_static_server(host="127.0.0.1", port=80, directory="content/localhost")
     servers = start_servers()
-    print("For Browser running on : http://localhost/index.html")
-    print("For Flash Projector running on : http://localhost/p/cbv/DungeonBlitz.swf?fv=cbq&gv=cbv")
+    console_print("For Browser running on : http://localhost/index.html")
+    console_print("For Flash Projector running on : http://localhost/p/cbv/DungeonBlitz.swf?fv=cbq&gv=cbv")
 
     if ENABLE_ADMIN_PANEL:
         try:
             from admin_panel import run_admin_panel
 
             threading.Thread(target=run_admin_panel,args=(lambda: GS.all_sessions, 5000),daemon=True).start()
-            print("Debug Panel running on http://127.0.0.1:5000/")
+            console_print("Debug Panel running on http://127.0.0.1:5000/")
         except ModuleNotFoundError:
-            print(
+            console_print(
                 """
         ------------------------------------------------------------------------------------------
         Flask is not installed. Admin panel disabled.
