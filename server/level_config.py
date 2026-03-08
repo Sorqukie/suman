@@ -8,7 +8,7 @@ from accounts import load_characters, save_characters
 from WorldEnter import build_enter_world_packet
 from bitreader import BitReader
 from constants import door, class_119, Entity, _load_json
-from globals import send_admin_chat, handle_entity_destroy_server, all_sessions, GS, PORTS, HOST
+from globals import send_admin_chat, handle_entity_destroy_server, all_sessions, GS, PORTS, HOST, send_hp_update
 
 DATA_DIR = "data"
 
@@ -600,10 +600,16 @@ def _find_intro_parrot_by_target_x(level_name: str, target_x: int):
     return best_id
 
 
-def _find_nearest_session_entity(session, names: set[str] | None, ref_x: float, ref_y: float, cue_names: set[str] | None = None):
+def _find_nearest_session_entity(
+    session,
+    names: set[str] | None,
+    ref_x: float,
+    ref_y: float,
+    cue_names: set[str] | None = None,
+):
     best_id = None
     best_dist = None
-    for eid, props in session.entities.items():
+    for eid, props in (getattr(session, "entities", {}) or {}).items():
         if not isinstance(props, dict):
             continue
         ent_name = str(props.get("name", ""))
@@ -622,52 +628,71 @@ def _find_nearest_session_entity(session, names: set[str] | None, ref_x: float, 
     return best_id, best_dist
 
 
-def _trigger_crafttown_tutorial_boss_intro(session, state: dict):
-    player = session.entities.get(session.clientEntID, {})
-    player_x = float(player.get("pos_x", player.get("x", 0)))
-    player_y = float(player.get("pos_y", player.get("y", 0)))
+def _select_crafttown_tutorial_last_guy_id(session) -> int | None:
+    best_id = None
+    best_x = None
 
-    # Trigger the original client boss flow by killing the real "am_LastGuy"
-    # cue instead of hard-destroying random GoblinDagger entities.
-    last_guy_id, _ = _find_nearest_session_entity(
-        session,
-        {"GoblinDagger"},
-        player_x,
-        player_y,
-        cue_names={"am_LastGuy"},
-    )
-    from globals import send_hp_update
+    for eid, props in (getattr(session, "entities", {}) or {}).items():
+        if not isinstance(props, dict):
+            continue
+        if str(props.get("name", "")) != "GoblinDagger":
+            continue
 
-    if last_guy_id:
-        send_hp_update(session, last_guy_id, -999999)
-        eprops = session.entities.get(last_guy_id, {})
-        if isinstance(eprops, dict):
-            eprops["ent_state"] = 6
-        print(f"[CraftTownTutorial] Forced am_LastGuy death ({last_guy_id}) for boss intro.")
-    else:
-        # Fallback for clients where cue name is not included in packet 0x08.
-        # Prefer the nearest GoblinDagger in the boss area instead of spawning a
-        # synthetic boss entity that can desync client-side room scripts.
-        fallback_id, _ = _find_nearest_session_entity(
-            session,
-            {"GoblinDagger"},
-            player_x,
-            player_y,
-        )
-        if fallback_id:
-            send_hp_update(session, fallback_id, -999999)
-            eprops = session.entities.get(fallback_id, {})
-            if isinstance(eprops, dict):
-                eprops["ent_state"] = 6
-            print(f"[CraftTownTutorial] Fallback: forced nearby GoblinDagger death ({fallback_id}) for boss intro.")
-        else:
-            print("[CraftTownTutorial] Warning: am_LastGuy/nearby GoblinDagger not found; intro may not trigger.")
+        cue_data = props.get("cue_data", {}) if isinstance(props.get("cue_data"), dict) else {}
+        cue_name = str(cue_data.get("character_name", "") or "")
+        if cue_name == "am_LastGuy":
+            return int(eid)
 
-    # ------------------------------------------------------------------
-    # The client handles spawning am_Boss directly now via the trigger.
-    # The server automatically sends UI info when it sees the 0x08 packet.
-    # ------------------------------------------------------------------
+        drama_anim = str(cue_data.get("DramaAnim", "") or props.get("DramaAnim", "") or "")
+        sleep_anim = str(cue_data.get("SleepAnim", "") or props.get("SleepAnim", "") or "")
+        ent_state = int(props.get("entState", props.get("ent_state", 0)) or 0)
+        if drama_anim == "Board" or ent_state == 2 or sleep_anim:
+            continue
+
+        x = float(props.get("pos_x", props.get("x", 0)))
+        if best_x is None or x > best_x:
+            best_x = x
+            best_id = int(eid)
+
+    return best_id
+
+
+def _trigger_crafttown_tutorial_boss_intro(session, state: dict, new_x: float) -> None:
+    if state.get("boss_intro_forced") or state.get("boss_defeated"):
+        return
+    if state.get("server_fallback"):
+        return
+
+    last_guy_id = _select_crafttown_tutorial_last_guy_id(session)
+    if last_guy_id is None:
+        return
+
+    send_hp_update(session, last_guy_id, -999999)
+
+    ent = session.entities.get(last_guy_id)
+    if isinstance(ent, dict):
+        ent["ent_state"] = 6
+        ent["entState"] = 6
+        ent["dead"] = True
+        ent["hp"] = 0
+        ent["rewards_granted"] = False
+
+    level_map = GS.level_entities.get(getattr(session, "current_level", ""), {})
+    level_entry = level_map.get(last_guy_id, {}) if isinstance(level_map, dict) else {}
+    level_props = level_entry.get("props", {}) if isinstance(level_entry, dict) else {}
+    if isinstance(level_props, dict):
+        level_props["ent_state"] = 6
+        level_props["entState"] = 6
+        level_props["dead"] = True
+        level_props["hp"] = 0
+        level_props["rewards_granted"] = False
+
+    handle_entity_destroy_server(session, last_guy_id, all_sessions)
+
     state["phase"] = 3
+    state["boss_intro_forced"] = True
+    state["forced_last_guy_id"] = last_guy_id
+    print(f"[{session.addr}] [CraftTownTutorial] Forced am_LastGuy death ({last_guy_id}) for boss intro.")
 
 
 def _trigger_crafttown_tutorial_parrot(session, new_x: float):
@@ -678,7 +703,7 @@ def _trigger_crafttown_tutorial_parrot(session, new_x: float):
     phase = int(state.get("phase", 0))
     target_x = None
     next_phase = phase
-    player = session.entities.get(session.clientEntID, {})
+    player = session.entities.get(session.clientEntID, {}) if getattr(session, "clientEntID", None) is not None else {}
     player_x = float(player.get("pos_x", player.get("x", new_x)))
     player_y = float(player.get("pos_y", player.get("y", 0)))
 
@@ -698,7 +723,7 @@ def _trigger_crafttown_tutorial_parrot(session, new_x: float):
             player_y,
         )
         reached_boss_trigger = (
-            (new_x <= -3200)
+            new_x <= -3200
             or (
                 phase >= 2
                 and oldman_id is not None
@@ -706,7 +731,7 @@ def _trigger_crafttown_tutorial_parrot(session, new_x: float):
             )
         )
         if reached_boss_trigger:
-            _trigger_crafttown_tutorial_boss_intro(session, state)
+            _trigger_crafttown_tutorial_boss_intro(session, state, new_x)
         return
 
     if target_x is None:

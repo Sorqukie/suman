@@ -586,15 +586,24 @@ def handle_entity_full_update(session, data):
         ety = get_ent_type(ent_name)
         rank = ety.get("EntRank") if ety else None
         is_rank_boss = rank == "Boss"
-        is_keep_boss = (session.current_level == "CraftTownTutorial" and ent_name == "GoblinShamanHood")
+        is_keep_boss = (
+            session.current_level == "CraftTownTutorial"
+            and ent_name in {"GoblinShamanHood", "IntroGoblinShamanHood"}
+        )
 
         sent_ids = getattr(session, "_boss_info_sent_ids", None)
         if sent_ids is None:
             sent_ids = set()
             session._boss_info_sent_ids = sent_ids
 
+        if is_keep_boss:
+            state = getattr(session, "keep_tutorial_state", None)
+            if isinstance(state, dict):
+                state["boss_entity_seen"] = entity_id
+                state["boss_entity_source"] = "client"
+
         if (is_rank_boss or is_keep_boss) and entity_id not in sent_ids:
-            boss_name = ent_name
+            boss_name = "Ranik, The Geomancer" if is_keep_boss else ent_name
             send_room_boss_info(
                 session,
                 entity_id,

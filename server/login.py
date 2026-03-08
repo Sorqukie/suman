@@ -7,13 +7,14 @@ import struct
 import threading
 import time
 
+from BitBuffer import BitBuffer
 from Character import build_login_character_list_bitpacked
 from WorldEnter import build_enter_world_packet, Player_Data_Packet
 from accounts import get_or_create_user_id, load_accounts, build_popup_packet, is_character_name_taken, load_characters, save_characters
 from ai_logic import AI_ENABLED, ensure_ai_loop, run_ai_loop
 from bitreader import BitReader
 from constants import EntType, load_class_template
-from entity import Send_Entity_Data, ensure_level_npcs, normalize_entity_for_send
+from entity import Send_Entity_Data, allocate_entity_id, ensure_level_npcs, normalize_entity_for_send
 from globals import SECRET, _level_add, all_sessions, GS, HOST, PORTS, send_quest_progress, reset_dungeon_run, init_dungeon_run, send_npc_dialog, send_mission_added
 from level_config import LEVEL_CONFIG, get_spawn_coordinates, send_room_event_start
 from socials import get_group_for_session, online_group_members, update_session_group_cache, build_group_update_packet
@@ -35,15 +36,391 @@ CLIENT_SPAWN_NPC_LEVELS = {
     "JadeCity", "JadeCityHard"
 }
 CLIENT_SPAWN_FALLBACK_SEC = 5.0
+KEEP_TUTORIAL_BOSS_NAMES = {"GoblinShamanHood", "IntroGoblinShamanHood"}
+KEEP_TUTORIAL_BOSS_DISPLAY_NAME = "Ranik, The Geomancer"
+KEEP_TUTORIAL_BOSS_SOUND = "D02_MoodLoop_GoblinHideout"
+KEEP_TUTORIAL_FALLBACK_BOSS_GRACE_SEC = 2.0
+KEEP_TUTORIAL_FALLBACK_CUTSCENE_SEC = 5.9
+KEEP_TUTORIAL_FALLBACK_POST_CUTSCENE_DELAY_SEC = 5.0
+KEEP_TUTORIAL_FALLBACK_BOARDING_ANIM_SEC = 0.35
+
 
 def should_client_spawn_npcs(level_name: str, is_dev_client: bool) -> bool:
     if is_dev_client:
         return True
     return level_name in CLIENT_SPAWN_NPC_LEVELS
 
+
 def _is_dungeon_level_for_runtime(level_name: str) -> bool:
     level_config = LEVEL_CONFIG.get(level_name, ("", 0, 0, False))
     return level_config[3] and level_name != "CraftTown"
+
+
+def _ensure_keep_tutorial_state(session) -> dict:
+    state = getattr(session, "keep_tutorial_state", None)
+    if not isinstance(state, dict):
+        state = {"phase": 0, "boss_defeated": False}
+        session.keep_tutorial_state = state
+    return state
+
+
+def _session_send_npc_spawn(session, npc: dict) -> None:
+    flat_npc = normalize_entity_for_send(npc)
+    payload = Send_Entity_Data(flat_npc)
+    session.conn.sendall(struct.pack(">HH", 0x0F, len(payload)) + payload)
+    session.entities[npc["id"]] = dict(npc)
+
+
+def _session_send_npc_state(session, npc: dict) -> None:
+    bb = BitBuffer()
+    bb.write_method_4(int(npc["id"]))
+    bb.write_method_45(0)
+    bb.write_method_45(0)
+    bb.write_method_45(0)
+    bb.write_method_6(int(npc.get("entState", 0)), 2)
+    bb.write_method_15(bool(npc.get("b_left", False)))
+    bb.write_method_15(bool(npc.get("b_running", False)))
+    bb.write_method_15(bool(npc.get("b_jumping", False)))
+    bb.write_method_15(bool(npc.get("b_dropping", False)))
+    bb.write_method_15(bool(npc.get("b_backpedal", False)))
+    bb.write_method_15(False)
+    payload = bb.to_bytes()
+    session.conn.sendall(struct.pack(">HH", 0x07, len(payload)) + payload)
+
+
+def _session_send_set_untargetable(session, entity_id: int, untargetable: bool) -> None:
+    bb = BitBuffer()
+    bb.write_method_4(int(entity_id))
+    bb.write_method_15(bool(untargetable))
+    payload = bb.to_bytes()
+    session.conn.sendall(struct.pack(">HH", 0xAE, len(payload)) + payload)
+
+
+def _ensure_npc_cue_data(npc: dict) -> dict:
+    cue = npc.get("cue_data", {})
+    if not isinstance(cue, dict):
+        cue = {}
+    cue = dict(cue)
+    for key in ("character_name", "DramaAnim", "SleepAnim"):
+        value = npc.get(key)
+        if value and key not in cue:
+            cue[key] = value
+    if cue:
+        npc["cue_data"] = cue
+    return cue
+
+
+def _classify_crafttown_tutorial_fallback_entities(level_map: dict) -> tuple[int | None, int | None, list[int]]:
+    boss_id = None
+    boss_dist = None
+    last_guy_id = None
+    last_guy_x = None
+    helper_ids: list[tuple[int, int]] = []
+
+    for eid, ent in level_map.items():
+        if not isinstance(ent, dict):
+            continue
+        props = ent.get("props", {})
+        if not isinstance(props, dict) or int(props.get("team", 0)) != 2:
+            continue
+
+        name = str(props.get("name", ""))
+        x = int(props.get("x", props.get("pos_x", 0)))
+        y = int(props.get("y", props.get("pos_y", 0)))
+
+        if name in KEEP_TUTORIAL_BOSS_NAMES:
+            dist = abs(x - 49) + abs(y - 1459)
+            if boss_dist is None or dist < boss_dist:
+                boss_dist = dist
+                boss_id = int(eid)
+            continue
+
+        if name == "GoblinShamanHood":
+            dist = abs(x - 49) + abs(y - 1459)
+            if boss_dist is None or dist < boss_dist:
+                boss_dist = dist
+                boss_id = int(eid)
+            continue
+
+        drama_anim = ""
+        cue = props.get("cue_data", {})
+        if isinstance(cue, dict):
+            drama_anim = str(cue.get("DramaAnim", ""))
+        if not drama_anim:
+            drama_anim = str(props.get("DramaAnim", ""))
+
+        if name == "GoblinDagger" and drama_anim == "Board":
+            helper_ids.append((x, int(eid)))
+            continue
+
+        if name == "GoblinDagger" and int(props.get("entState", 0)) != 2:
+            if last_guy_x is None or x > last_guy_x:
+                last_guy_x = x
+                last_guy_id = int(eid)
+
+    helper_ids.sort()
+    return last_guy_id, boss_id, [eid for _, eid in helper_ids]
+
+
+def _ensure_crafttown_tutorial_fallback_hostiles(level_map: dict) -> None:
+    has_hostiles = any(
+        isinstance(ent, dict)
+        and isinstance(ent.get("props"), dict)
+        and int(ent["props"].get("team", 0)) == 2
+        for ent in level_map.values()
+    )
+    if has_hostiles:
+        return
+
+    json_path = os.path.join(os.path.dirname(__file__), "world_npcs", "CraftTownTutorial.json")
+    with open(json_path, "r") as file:
+        data = json.load(file)
+
+    for npc_template in data:
+        if int(npc_template.get("team", 0)) != 2:
+            continue
+        npc_id = allocate_entity_id()
+        npc = dict(npc_template)
+        npc["id"] = npc_id
+        npc.setdefault("x", npc.get("pos_x", npc.get("x", 0)))
+        npc.setdefault("y", npc.get("pos_y", npc.get("y", 0)))
+        npc["pos_x"] = npc.get("x", 0)
+        npc["pos_y"] = npc.get("y", 0)
+        _ensure_npc_cue_data(npc)
+        level_map[npc_id] = {
+            "id": npc_id,
+            "kind": "npc",
+            "session": None,
+            "props": npc,
+        }
+
+
+def _prepare_crafttown_tutorial_fallback_entities(level_map: dict) -> tuple[int | None, int | None, list[int]]:
+    last_guy_id, boss_id, helper_ids = _classify_crafttown_tutorial_fallback_entities(level_map)
+
+    if last_guy_id is not None:
+        last_guy_props = level_map[last_guy_id]["props"]
+        last_guy_props["character_name"] = "am_LastGuy"
+        cue = _ensure_npc_cue_data(last_guy_props)
+        cue["character_name"] = "am_LastGuy"
+
+    if boss_id is not None:
+        boss_props = level_map[boss_id]["props"]
+        boss_props["name"] = "IntroGoblinShamanHood"
+        boss_props["untargetable"] = True
+        boss_props["entState"] = 2
+        boss_props["character_name"] = ",IntroGoblinShamanHood"
+        cue = _ensure_npc_cue_data(boss_props)
+        cue["character_name"] = ",IntroGoblinShamanHood"
+
+    for helper_id in helper_ids:
+        helper_props = level_map[helper_id]["props"]
+        helper_props["untargetable"] = True
+        helper_props["entState"] = 2
+        helper_props["DramaAnim"] = "Board"
+        cue = _ensure_npc_cue_data(helper_props)
+        cue.setdefault("DramaAnim", "Board")
+
+    return last_guy_id, boss_id, helper_ids
+
+
+def _spawn_crafttown_tutorial_fallback(session, force_reload: bool) -> None:
+    level_name = session.current_level
+    ensure_level_npcs(level_name, force_reload=force_reload)
+    level_map = GS.level_entities.setdefault(level_name, {})
+    _ensure_crafttown_tutorial_fallback_hostiles(level_map)
+    last_guy_id, boss_id, helper_ids = _prepare_crafttown_tutorial_fallback_entities(level_map)
+
+    if _is_dungeon_level_for_runtime(level_name):
+        reset_dungeon_run(level_name, user_id=session.user_id)
+        session.current_char_dict["questTrackerState"] = 0
+        send_quest_progress(session, 0)
+
+    state = _ensure_keep_tutorial_state(session)
+    state.update(
+        {
+            "server_fallback": True,
+            "fallback_intro_started": False,
+            "fallback_waves_started": False,
+            "fallback_last_guy_id": last_guy_id,
+            "fallback_boss_id": boss_id,
+            "fallback_helper_ids": helper_ids,
+            "boss_entity_seen": None,
+            "boss_entity_source": None,
+        }
+    )
+
+    for ent in level_map.values():
+        if ent.get("kind") != "npc":
+            continue
+        npc = ent.get("props", {})
+        if not isinstance(npc, dict):
+            continue
+        npc_id = int(npc.get("id", 0))
+        if npc_id == boss_id or npc_id in helper_ids:
+            continue
+        _session_send_npc_spawn(session, npc)
+
+    if not getattr(session, "_keep_intro_skit_sent", False):
+        parrot_id = next(
+            (
+                eid
+                for eid, ent in level_map.items()
+                if isinstance(ent, dict)
+                and isinstance(ent.get("props"), dict)
+                and ent.get("props", {}).get("name") == "IntroParrot"
+            ),
+            None,
+        )
+        if parrot_id is not None:
+            from globals import build_start_skit_packet
+
+            session.conn.sendall(build_start_skit_packet(parrot_id, dialogue_id=0, mission_id=5))
+            session._keep_intro_skit_sent = True
+
+    print(
+        f"[Login] CraftTownTutorial fallback armed: last_guy={last_guy_id}, "
+        f"boss={boss_id}, helpers={len(helper_ids)}"
+    )
+
+
+def _activate_crafttown_tutorial_fallback_enemy(session, entity_id: int) -> None:
+    level_map = GS.level_entities.get(session.current_level, {})
+    entry = level_map.get(entity_id, {})
+    npc = entry.get("props", {}) if isinstance(entry, dict) else {}
+    if not isinstance(npc, dict):
+        return
+
+    npc["untargetable"] = False
+    npc["entState"] = 0
+    session.entities.setdefault(entity_id, dict(npc))
+    session.entities[entity_id]["untargetable"] = False
+    session.entities[entity_id]["entState"] = 0
+    _session_send_set_untargetable(session, entity_id, False)
+    _session_send_npc_state(session, npc)
+
+
+def _start_crafttown_tutorial_fallback_waves(session, state: dict) -> None:
+    if state.get("fallback_waves_started"):
+        return
+    state["fallback_waves_started"] = True
+
+    def _worker():
+        level_name = session.current_level
+        helper_ids = list(state.get("fallback_helper_ids", []))
+        level_map = GS.level_entities.get(level_name, {})
+        active_helper_ids: list[int] = []
+        for helper_id in helper_ids:
+            if not getattr(session, "running", False):
+                return
+            if session.current_level != level_name or state.get("boss_defeated"):
+                return
+            entry = level_map.get(helper_id, {})
+            helper = entry.get("props", {}) if isinstance(entry, dict) else {}
+            if not isinstance(helper, dict):
+                continue
+            _session_send_npc_spawn(session, helper)
+            active_helper_ids.append(helper_id)
+
+        if not active_helper_ids:
+            return
+
+        time.sleep(KEEP_TUTORIAL_FALLBACK_BOARDING_ANIM_SEC)
+        if session.current_level != level_name or state.get("boss_defeated"):
+            return
+
+        for helper_id in active_helper_ids:
+            _activate_crafttown_tutorial_fallback_enemy(session, helper_id)
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+
+def maybe_start_crafttown_tutorial_fallback_intro(session) -> None:
+    state = _ensure_keep_tutorial_state(session)
+    if not state.get("server_fallback") or state.get("fallback_intro_started"):
+        return
+    if state.get("boss_defeated"):
+        return
+
+    state["fallback_intro_started"] = True
+
+    def _worker():
+        level_name = session.current_level
+        started_at = time.monotonic()
+        while time.monotonic() - started_at < KEEP_TUTORIAL_FALLBACK_BOSS_GRACE_SEC:
+            if not getattr(session, "running", False):
+                return
+            if session.current_level != level_name or state.get("boss_defeated"):
+                return
+            if state.get("boss_entity_source") == "client":
+                return
+            time.sleep(0.1)
+
+        boss_id = state.get("fallback_boss_id")
+        if boss_id is None:
+            return
+
+        level_map = GS.level_entities.get(level_name, {})
+        entry = level_map.get(boss_id, {})
+        boss = entry.get("props", {}) if isinstance(entry, dict) else {}
+        if not isinstance(boss, dict):
+            return
+
+        _session_send_npc_spawn(session, boss)
+        state["boss_entity_seen"] = boss_id
+        state["boss_entity_source"] = "fallback"
+
+        from globals import send_room_boss_info, send_room_sound
+
+        send_room_boss_info(
+            session,
+            boss_id,
+            KEEP_TUTORIAL_BOSS_DISPLAY_NAME,
+            room_id=getattr(session, "current_room_id", 0),
+        )
+        if not getattr(session, "_keep_boss_music_started", False):
+            send_room_sound(
+                session,
+                KEEP_TUTORIAL_BOSS_SOUND,
+                0.9,
+                room_id=getattr(session, "current_room_id", 0),
+            )
+            session._keep_boss_music_started = True
+
+        time.sleep(KEEP_TUTORIAL_FALLBACK_CUTSCENE_SEC)
+        if session.current_level != level_name or state.get("boss_defeated"):
+            return
+        if state.get("boss_entity_source") == "client":
+            return
+
+        time.sleep(KEEP_TUTORIAL_FALLBACK_POST_CUTSCENE_DELAY_SEC)
+        if session.current_level != level_name or state.get("boss_defeated"):
+            return
+        if state.get("boss_entity_source") == "client":
+            return
+
+        _activate_crafttown_tutorial_fallback_enemy(session, boss_id)
+        _start_crafttown_tutorial_fallback_waves(session, state)
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+
+def cleanup_crafttown_tutorial_fallback(session) -> None:
+    state = _ensure_keep_tutorial_state(session)
+    helper_ids = list(state.get("fallback_helper_ids", []))
+    if not helper_ids:
+        return
+
+    from globals import build_destroy_entity_packet
+
+    level_map = GS.level_entities.get(session.current_level, {})
+    for entity_id in helper_ids:
+        session.entities.pop(entity_id, None)
+        if level_map and entity_id in level_map:
+            del level_map[entity_id]
+        pkt = build_destroy_entity_packet(entity_id)
+        session.conn.sendall(pkt)
+
 
 def _spawn_server_level_npcs_for_session(session, force_reload: bool):
     ensure_level_npcs(session.current_level, force_reload=force_reload)
@@ -70,12 +447,7 @@ def _spawn_server_level_npcs_for_session(session, force_reload: bool):
         if ent["kind"] == "npc"
     ]
     for npc in npcs:
-        flat_npc = normalize_entity_for_send(npc)
-        payload = Send_Entity_Data(flat_npc)
-        session.conn.sendall(
-            struct.pack(">HH", 0x0F, len(payload)) + payload
-        )
-        session.entities[npc["id"]] = npc
+        _session_send_npc_spawn(session, npc)
 
     # CraftTownTutorial fallback: if NPCs are server-spawned, emit the intro parrot skit
     # because the client-side 0x08 hook will not run in this path.
@@ -111,7 +483,10 @@ def _start_client_spawn_fallback(session, force_reload: bool):
             return
 
         print(f"[Login] No client NPC spawn packets detected for {level_name}; falling back to server NPC spawns.")
-        _spawn_server_level_npcs_for_session(session, force_reload=force_reload)
+        if level_name == "CraftTownTutorial":
+            _spawn_crafttown_tutorial_fallback(session, force_reload=False)
+        else:
+            _spawn_server_level_npcs_for_session(session, force_reload=force_reload)
         if AI_ENABLED:
             ensure_ai_loop(level_name, run_ai_loop)
 
@@ -495,7 +870,6 @@ def handle_gameserver_login(session, data):
     session.granted_xp_targets = set()
     session._boss_info_sent_ids = set()
     session._keep_boss_music_started = False
-    session._keep_boss_intro_started = False
     session._keep_intro_skit_sent = False
     session._keep_room_events_started = set()
     session.current_room_id = 0
@@ -528,16 +902,12 @@ def handle_gameserver_login(session, data):
     if session.current_level == "CraftTownTutorial":
         from constants import Mission
         from Commands import _can_start_mission, _persist_char_missions, _set_mission_state
-        from globals import build_start_skit_packet, send_room_boss_info
+        from globals import build_start_skit_packet
         
         # Prime the first two tutorial rooms so initial cutscenes/scripts fire.
         # Room 7 contains the boss quest completion trigger, so we don't start it here.
         send_room_event_start(session, 0, True)
         send_room_event_start(session, 1, True)
-        
-        # Set Boss Info so the HP bar displays
-        send_room_boss_info(session, 0, "Ranik, The Geomancer")
-        print(f"[{session.addr}] Sent Room 0/1 start and Boss Info for CraftTownTutorial")
 
         # Ensure mission 5 is truly active on server for this character.
         # Players can be routed into CraftTownTutorial before accepting from mayor,

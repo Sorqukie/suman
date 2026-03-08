@@ -97,6 +97,7 @@ package
             this.bIntroStarted = true;
             this.am_LastGuy.Kill();
             this.am_Boss.Spawn();
+            this.am_Boss.DeepSleep();
             param1.PlayScript(param1.cutSceneStartBoss);
             param1.bossFightPhase = this.UpdateBossFight;
          }
@@ -104,13 +105,31 @@ package
       
       public function UpdateBossFight(param1:a_GameHook) : void
       {
-         var _loc2_:a_Cue = null;
          if(!param1.OnScriptFinish(param1.cutSceneStartBoss))
+         {
+            return;
+         }
+         param1.SetPhase(this.UpdateBossRevealDelay);
+      }
+
+      public function UpdateBossRevealDelay(param1:a_GameHook) : void
+      {
+         if(!param1.AtTime(5000))
          {
             return;
          }
          this.am_Boss.visible = true;
          this.am_Boss.RemoveBuff("Untouchable");
+         this.am_Boss.Aggro();
+         param1.Group(this.am_MonsterGroup).Spawn();
+         param1.Group(this.am_MonsterGroup).Aggro();
+         param1.SetPhase(this.UpdateBossCombat);
+      }
+
+      public function UpdateBossCombat(param1:a_GameHook) : void
+      {
+         var _loc2_:a_Cue = null;
+         var _loc3_:Number = 0;
          if(this.am_Boss.Defeated())
          {
             param1.Group(this.am_MonsterGroup).Kill();
@@ -120,13 +139,17 @@ package
          }
          if(param1.AtTimeRepeat(2000,0))
          {
-            _loc2_ = this.monsterList[this.spawnIndex];
-            if(!_loc2_.Health())
+            _loc3_ = 0;
+            while(_loc3_ < this.numMonsters)
             {
-               _loc2_.Remove();
-               _loc2_.Spawn();
-               _loc2_.Aggro();
-               this.spawnIndex = this.spawnIndex < this.numMonsters - 1 ? uint(this.spawnIndex + 1) : 0;
+               _loc2_ = this.monsterList[_loc3_];
+               if(!_loc2_.Health())
+               {
+                  _loc2_.Remove();
+                  _loc2_.Spawn();
+                  _loc2_.Aggro();
+               }
+               _loc3_++;
             }
          }
       }

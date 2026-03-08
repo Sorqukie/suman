@@ -221,46 +221,27 @@ def handle_entity_destroy(session, data):
             props = destroyed_level_entry.get("props", {}) if isinstance(destroyed_level_entry, dict) else {}
             ent_name = props.get("name", "")
 
+        state = getattr(session, "keep_tutorial_state", None)
+        if not isinstance(state, dict):
+            state = {"phase": 0, "boss_defeated": False}
+            session.keep_tutorial_state = state
+
+        if (
+            state.get("server_fallback")
+            and entity_id == state.get("fallback_last_guy_id")
+            and not state.get("fallback_intro_started")
+        ):
+            from login import maybe_start_crafttown_tutorial_fallback_intro
+
+            maybe_start_crafttown_tutorial_fallback_intro(session)
+
         if ent_name in ("GoblinShamanHood", "IntroGoblinShamanHood"):
-            state = getattr(session, "keep_tutorial_state", None)
-            if not isinstance(state, dict):
-                state = {}
-                session.keep_tutorial_state = state
             state["boss_defeated"] = True
-            print(f"[{session.addr}] [CraftTownTutorial] Ranik, The Geomancer destroyed! Triggering cinematic...")
-            from globals import build_start_skit_packet
+            print(f"[{session.addr}] [CraftTownTutorial] Ranik, The Geomancer destroyed.")
+            if state.get("server_fallback"):
+                from login import cleanup_crafttown_tutorial_fallback
 
-            # Find IntroParrot by name from level entities (dynamic IDs),
-            # preferring the one nearest to the player.
-            level_map = GS.level_entities.get("CraftTownTutorial", {})
-            player_ent = session.entities.get(session.clientEntID, {})
-            player_x = int(player_ent.get("pos_x", player_ent.get("x", 0)))
-            parrot_id = None
-            best_dist = None
-            for eid, lent in level_map.items():
-                props = lent.get("props", {}) if isinstance(lent, dict) else {}
-                if props.get("name") != "IntroParrot":
-                    continue
-                px = int(props.get("x", props.get("pos_x", 0)))
-                dist = abs(px - player_x)
-                if best_dist is None or dist < best_dist:
-                    parrot_id = eid
-                    best_dist = dist
-
-            if parrot_id:
-                pkt = build_start_skit_packet(parrot_id, dialogue_id=2, mission_id=5)
-                session.conn.sendall(pkt)
-
-            # If a Tinker cue/entity exists in this tutorial map, trigger follow-up skit.
-            tinker_id = None
-            for eid, lent in level_map.items():
-                props = lent.get("props", {}) if isinstance(lent, dict) else {}
-                name = str(props.get("name", ""))
-                if "tinker" in name.lower():
-                    tinker_id = eid
-                    break
-            if tinker_id:
-                session.conn.sendall(build_start_skit_packet(tinker_id, dialogue_id=0, mission_id=0))
+                cleanup_crafttown_tutorial_fallback(session)
 
 def handle_buff_tick_dot(session, data):
     br = BitReader(data[4:])
@@ -444,47 +425,6 @@ def handle_power_hit(session, data):
         # print(f"[Combat] Entity {target_entity_id} HP: {current_hp} -> {new_hp}")
 
     ent_name = target.get("name") if target else "Unknown"
-    if (
-        target
-        and level == "CraftTownTutorial"
-        and ent_name == "GoblinShamanHood"
-        and not getattr(session, "_keep_boss_intro_started", False)
-    ):
-        from globals import build_start_skit_packet, send_room_boss_info, send_room_sound
-
-        # Force boss UI/music the first time the keep boss is engaged.
-        send_room_boss_info(
-            session,
-            target_entity_id,
-            "Ranik, The Geomancer",
-            room_id=getattr(session, "current_room_id", 0),
-        )
-        send_room_sound(
-            session,
-            "D02_MoodLoop_GoblinHideout",
-            0.9,
-            room_id=getattr(session, "current_room_id", 0),
-        )
-
-        # Trigger nearby parrot skit as the boss-intro beat.
-        level_map = GS.level_entities.get("CraftTownTutorial", {})
-        player_ent = session.entities.get(session.clientEntID, {})
-        player_x = int(player_ent.get("pos_x", player_ent.get("x", 0)))
-        parrot_id = None
-        best_dist = None
-        for eid, lent in level_map.items():
-            props = lent.get("props", {}) if isinstance(lent, dict) else {}
-            if props.get("name") != "IntroParrot":
-                continue
-            px = int(props.get("x", props.get("pos_x", 0)))
-            dist = abs(px - player_x)
-            if best_dist is None or dist < best_dist:
-                best_dist = dist
-                parrot_id = eid
-        if parrot_id:
-            session.conn.sendall(build_start_skit_packet(parrot_id, dialogue_id=2, mission_id=5))
-
-        session._keep_boss_intro_started = True
 
     # Trigger reward ONLY on lethal damage and if not already granted
     # NOTE: target is None for client-spawned mobs — rewards for those go through
